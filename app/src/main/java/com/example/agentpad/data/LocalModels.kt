@@ -2,6 +2,7 @@ package com.example.agentpad.data
 
 import android.app.ActivityManager
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.StatFs
 import java.io.File
@@ -308,6 +309,59 @@ fun detectGgufQuant(fileName: String): String? {
     val name = fileName.substringAfterLast('/').substringAfterLast('\\')
     val regex = Regex("""(?i)(?:^|[._\-\s])(IQ\d+(?:_[A-Z0-9]+)*|Q\d+(?:_[A-Z0-9]+)*|BF16|F16|F32)(?:$|[._\-\s])""")
     return regex.find(name)?.groupValues?.getOrNull(1)?.uppercase(Locale.US)
+}
+
+/** 本地 GGUF 导入草稿中的单个已选文件（主模型或可选 mmproj 投影）。 */
+data class LocalGgufFile(
+    val uri: Uri? = null,
+    val name: String = "",
+    val sizeBytes: Long = -1L,
+) {
+    val picked: Boolean get() = uri != null
+}
+
+/** 「本地 GGUF 导入」卡片的选择草稿：主模型必选，mmproj 多模态投影可选（图文模型需要）。 */
+data class LocalGgufImportDraft(
+    val main: LocalGgufFile = LocalGgufFile(),
+    val mmproj: LocalGgufFile = LocalGgufFile(),
+) {
+    /** 已知大小合计（任一已选文件大小未知返回 -1），用于导入前的内存 / 存储适配判断。 */
+    val knownTotalBytes: Long
+        get() = combinedGgufImportBytes(main.sizeBytes, if (mmproj.picked) mmproj.sizeBytes else null)
+}
+
+/**
+ * 导入前估算的总字节数：[mmprojSizeBytes] 为 null 表示未选择 mmproj（只算主模型）；
+ * 已选择但大小未知（<=0）或主模型大小未知时返回 -1。
+ */
+fun combinedGgufImportBytes(mainSizeBytes: Long, mmprojSizeBytes: Long?): Long = when {
+    mainSizeBytes <= 0L -> -1L
+    mmprojSizeBytes == null -> mainSizeBytes
+    mmprojSizeBytes <= 0L -> -1L
+    else -> mainSizeBytes + mmprojSizeBytes
+}
+
+/** 文件名是否看起来是 mmproj 多模态投影（不区分大小写，含 "mmproj"）。 */
+fun isMmprojFileName(fileName: String): Boolean =
+    fileName.substringAfterLast('/').substringAfterLast('\\').contains("mmproj", ignoreCase = true)
+
+/**
+ * 把用户选择的 mmproj 文件规范化为 GenieX LOCALFS 可识别的 `mmproj-*.gguf` 文件名：
+ * 保留原名主体（仅替换不安全字符）；缺少 `mmproj` 前缀时补 `mmproj-`，`mmproj.gguf` 补为 `mmproj-model.gguf`。
+ */
+fun normalizeMmprojStagedName(fileName: String): String {
+    val base = fileName.substringAfterLast('/').substringAfterLast('\\')
+        .replace(Regex("[^A-Za-z0-9._-]"), "_")
+    val noExt = if (base.length > 5 && base.lowercase(Locale.US).endsWith(".gguf")) base.dropLast(5) else base
+    val rawStem = noExt.ifBlank { "model" }
+    val stem = if (rawStem.any { it.isLetterOrDigit() }) rawStem else "model"
+    val normalizedStem = if (stem.lowercase(Locale.US).startsWith("mmproj")) {
+        val rest = stem.drop("mmproj".length).trimStart('-', '_', '.')
+        "mmproj-" + rest.ifBlank { "model" }
+    } else {
+        "mmproj-$stem"
+    }
+    return "$normalizedStem.gguf"
 }
 
 data class LocalInstalledModel(

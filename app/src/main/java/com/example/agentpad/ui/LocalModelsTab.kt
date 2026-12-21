@@ -58,6 +58,7 @@ import com.example.agentpad.data.LocalCompute
 import com.example.agentpad.data.LocalDeployState
 import com.example.agentpad.data.LocalDeviceInfo
 import com.example.agentpad.data.LocalFit
+import com.example.agentpad.data.LocalGgufImportDraft
 import com.example.agentpad.data.LocalInstalledModel
 import com.example.agentpad.data.LocalParamBounds
 import com.example.agentpad.data.LocalPhase
@@ -89,8 +90,18 @@ internal fun LocalModelsTab(state: AppUiState, vm: AppViewModel) {
     var llamaUrlDraft by remember(state.settings.llamaServerUrl) { mutableStateOf(state.settings.llamaServerUrl) }
     var hfDraft by remember(state.settings.hfToken) { mutableStateOf(state.settings.hfToken) }
 
-    val ggufPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) vm.importLocalGguf(uri)
+    val ggufMainPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.pickLocalGgufMain(uri)
+    }
+    val ggufMmprojPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.pickLocalGgufMmproj(uri)
+    }
+    val pickGgufMain: () -> Unit = {
+        // 部分文件管理器会按 MIME 过滤掉 .gguf，这里沿用「所有文件」保证可选到模型。
+        ggufMainPicker.launch(arrayOf("*/*"))
+    }
+    val pickGgufMmproj: () -> Unit = {
+        ggufMmprojPicker.launch(arrayOf("*/*"))
     }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -159,7 +170,11 @@ internal fun LocalModelsTab(state: AppUiState, vm: AppViewModel) {
                     geniex = geniex,
                     busy = busy,
                     uninstalling = uninstalling,
-                    onPick = { ggufPicker.launch(arrayOf("*/*")) },
+                    draft = state.localGgufDraft,
+                    onPickMain = pickGgufMain,
+                    onPickMmproj = pickGgufMmproj,
+                    onClearMmproj = { vm.clearLocalGgufMmproj() },
+                    onStartImport = { vm.startLocalGgufImport() },
                 )
             } else {
                 Spacer(Modifier.height(10.dp))
@@ -840,10 +855,18 @@ private fun GgufImportCard(
     geniex: Boolean,
     busy: Boolean,
     uninstalling: Boolean,
-    onPick: () -> Unit,
+    draft: LocalGgufImportDraft,
+    onPickMain: () -> Unit,
+    onPickMmproj: () -> Unit,
+    onClearMmproj: () -> Unit,
+    onStartImport: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     val enabled = geniex && device?.supported == true && !busy && !uninstalling
+    val main = draft.main
+    val mmproj = draft.mmproj
+    val totalKnown = draft.knownTotalBytes
+    val fit = if (totalKnown > 0L) device?.fitForGguf(totalKnown) else null
     CardBox(Modifier.fillMaxWidth()) {
         Column {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -857,7 +880,7 @@ private fun GgufImportCard(
                 Column(Modifier.weight(1f)) {
                     Text("导入本地 GGUF", style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
                     Text(
-                        "已有 .gguf 模型文件？通过系统文件选择器导入为本地模型，自动复制到应用私有目录并试跑。需约 2 倍文件大小的临时空间。",
+                        "已有 .gguf 模型文件？先选择模型文件（图文模型可再选一个 mmproj.gguf 视觉投影），确认后通过系统文件选择器导入为本地模型，自动复制到应用私有目录并试跑。需约 2 倍文件大小的临时空间。",
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.onSurfaceVariant,
                     )
@@ -865,29 +888,139 @@ private fun GgufImportCard(
             }
             Spacer(Modifier.height(8.dp))
             Text(
-                "Q4_0 量化优先使用 Hexagon NPU；Q4_K_M / Q8_0 / F16 等通常回退 GPU 或 CPU。Gemma 4 等 VLM 请使用上方预设部署（会自动带上 mmproj）。单文件导入若缺少 mmproj 将无法加载图文模型。",
+                "Q4_0 量化优先使用 Hexagon NPU；Q4_K_M / Q8_0 / F16 等通常回退 GPU 或 CPU。纯文本模型只需主模型文件；Gemma 4 等 VLM 需同时选择 mmproj.gguf（文件名通常含 mmproj，如 mmproj-F16.gguf），否则按纯文本模型加载。",
                 style = MaterialTheme.typography.labelSmall,
                 color = cs.onSurfaceVariant.copy(alpha = 0.85f),
             )
             Spacer(Modifier.height(10.dp))
+
+            // ---- 主模型（必选）----
+            GgufFileRow(
+                label = "主模型（必选）",
+                fileName = main.name,
+                sizeBytes = main.sizeBytes,
+                picked = main.picked,
+                enabled = enabled,
+                emptyHint = "未选择 · .gguf 权重文件",
+                buttonText = if (main.picked) "更换模型" else "选择 GGUF 文件",
+                onPick = onPickMain,
+                onClear = null,
+            )
+            Spacer(Modifier.height(6.dp))
+
+            // ---- mmproj（可选）----
+            GgufFileRow(
+                label = "mmproj 多模态投影（可选）",
+                fileName = mmproj.name,
+                sizeBytes = mmproj.sizeBytes,
+                picked = mmproj.picked,
+                enabled = enabled,
+                emptyHint = "未选择 · 纯文本模型可留空；VLM 请选择 mmproj-*.gguf",
+                buttonText = if (mmproj.picked) "更换 mmproj" else "选择 mmproj 文件",
+                onPick = onPickMmproj,
+                onClear = if (mmproj.picked) onClearMmproj else null,
+            )
+
+            if (mmproj.picked) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "已选择 mmproj：导入时会与主模型放入同一目录，VLM 将同时加载视觉编码器并自动识别为「多模态 VLM · 支持图片输入」。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.secondary,
+                )
+            }
+            if (main.picked && mmproj.picked && mmproj.uri != null && main.uri == mmproj.uri) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "mmproj 不能与主模型为同一个文件，请重新选择。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.error,
+                )
+            }
+
+            Spacer(Modifier.height(10.dp))
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PillButton(
-                    text = "选择 GGUF 文件",
-                    icon = AppIcons.Folder,
-                    enabled = enabled,
-                    onClick = onPick,
+                    text = "开始导入",
+                    primary = true,
+                    icon = AppIcons.Download,
+                    enabled = enabled && main.picked && mmproj.uri != main.uri,
+                    onClick = onStartImport,
                 )
                 Text(
                     when {
                         !geniex -> "仅 GenieX 内置引擎支持导入"
                         device == null || !device.supported -> "当前设备不支持"
                         busy -> "请等待当前部署任务结束"
-                        else -> "导入后在对话中直接选择该本地模型"
+                        !main.picked -> "先选择主模型 GGUF，再按需选择 mmproj"
+                        fit != null && !fit.deployable -> "无法导入：${fit.label}"
+                        else -> when {
+                            mmproj.picked -> "将导入主模型 + mmproj（约 ${formatStorage(totalKnown.takeIf { it > 0L } ?: 0L)}）并在对话中可直接选择"
+                            else -> "导入后在对话中直接选择该本地模型（纯文本）"
+                        }
                     },
                     style = MaterialTheme.typography.labelSmall,
-                    color = cs.onSurfaceVariant,
+                    color = if (fit != null && !fit.deployable) cs.error else cs.onSurfaceVariant,
                 )
             }
+        }
+    }
+}
+
+/** 单行文件选择框：左侧标题 + 已选文件名 / 大小，右侧选择（与清除）按钮；未选择时显示提示文案。 */
+@Composable
+private fun GgufFileRow(
+    label: String,
+    fileName: String,
+    sizeBytes: Long,
+    picked: Boolean,
+    enabled: Boolean,
+    emptyHint: String,
+    buttonText: String,
+    onPick: () -> Unit,
+    onClear: (() -> Unit)?,
+) {
+    val cs = MaterialTheme.colorScheme
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(cs.surfaceVariant.copy(alpha = 0.45f))
+            .border(1.dp, cs.outlineVariant.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
+        Spacer(Modifier.height(4.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (picked) fileName.ifBlank { "已选择文件" } else emptyHint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (picked) cs.onSurface else cs.onSurfaceVariant.copy(alpha = 0.75f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (picked && sizeBytes > 0L) {
+                    Text(
+                        formatStorage(sizeBytes),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+            }
+            if (onClear != null) {
+                PillButton(
+                    text = "清除",
+                    enabled = enabled,
+                    onClick = onClear,
+                )
+            }
+            PillButton(
+                text = buttonText,
+                icon = AppIcons.Folder,
+                enabled = enabled,
+                onClick = onPick,
+            )
         }
     }
 }

@@ -287,7 +287,7 @@ fun SettingsScreen(state: AppUiState, vm: AppViewModel, widthClass: WidthClass, 
                         onClick = { vm.openModelSettings(1) },
                     )
                 }
-                Hint("本地模型与 API 调用统一在「模型设置」中管理：支持一键部署 Qwen3 / Gemma 4、导入本地 GGUF 文件与一键卸载；不影响远程 API 主流程。")
+                Hint("本地模型与 API 调用统一在「模型设置」中管理：支持一键部署 Qwen3 / Gemma 4、导入本地 GGUF（可选附带 mmproj 投影）与一键卸载；不影响远程 API 主流程。")
 
                 SectionTitle("数据")
                 Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
@@ -296,7 +296,7 @@ fun SettingsScreen(state: AppUiState, vm: AppViewModel, widthClass: WidthClass, 
                 Hint("仅删除本机会话记录，不会修改模型设置中的 API 配置与本地模型。")
 
                 SectionTitle("关于")
-                InfoRow("版本", "0.1.0 · 图标与液态玻璃版")
+                InfoRow("版本", "0.2.0 · 本地导入支持 mmproj")
                 InfoRow("协议", "API 调用：OpenAI 兼容 · /chat/completions · SSE")
                 InfoRow("本地推理", "GenieX 内置引擎（llama.cpp / QNN）· GGUF 导入")
                 InfoRow("存储", "本机 SharedPreferences · API Key / HF Token 由 Android Keystore 加密")

@@ -8,7 +8,7 @@
 
 AgentPad 是一款面向 Android 平板/手机的本地优先 AI 助手：既支持 OpenAI 兼容的远程 API，也内置 **Qualcomm GenieX 0.13.0** 本地推理（Hexagon NPU / Adreno GPU / CPU），支持 **VLM 图片理解**、**工具调用**、**Word / Excel / PPT 文档 Agent**，交互与三栏文档编辑区向 WorkBuddy / WPS AI 靠拢。
 
-> 当前版本：**v0.1.0**（versionCode 1）。仅支持 `arm64-v8a`，推荐骁龙 8 Elite（SM8750）等具备 Hexagon NPU 的设备。
+> 当前版本：**v0.2.0**（versionCode 2）。仅支持 `arm64-v8a`，推荐骁龙 8 Elite（SM8750）等具备 Hexagon NPU 的设备。
 
 ---
 
@@ -17,7 +17,8 @@ AgentPad 是一款面向 Android 平板/手机的本地优先 AI 助手：既支
 ### 本地 AI（GenieX 0.13.0）
 - 接入 `geniex-android-aar-v0.13.0.aar`（`llama.cpp` + QAIRT/QNN 双运行时），保留外部 `llama-server` 备用引擎。
 - 计算单元可选 **AUTO / NPU / GPU / CPU**；AUTO 按 NPU → GPU → CPU 依次回退，不默认启用实验性 Hybrid。
-- 预设模型一键部署/卸载（Qwen3-4B / 1.7B / Qwen3.5 等，默认国内镜像 `hf-mirror.com`，可切回官方源），支持本地 `.gguf` 文件导入。
+- 预设模型一键部署/卸载（Qwen3-4B / 1.7B / Qwen3.5 等，默认国内镜像 `hf-mirror.com`，可切回官方源），支持本地 `.gguf` 文件导入；
+- **本地 GGUF 导入（v0.2.0）**：导入卡片提供「主模型（必选）」与「mmproj 多模态投影（可选）」两个文件选择框——先选 `.gguf` 主模型，图文模型再选 `mmproj.gguf`（文件名含 `mmproj`，如 `mmproj-F16.gguf`），点「开始导入」后主模型与 mmproj 复制到同一暂存目录（mmproj 规范化为 `mmproj-*.gguf`），由 GenieX LOCALFS 一次导入并按 VLM 自动配置图片输入；纯文本模型可留空 mmproj，仍按 LLM 加载。
 - **VLM 图片理解**：Base64 图片解码后缩放为临时 JPEG 供原生层读取，按附件哈希缓存复用，限制单图体积/像素与缓存上限；Gemma 4 多模态模型默认优先 CPU ViT 以降低 HTP 争抢。
 - **工具调用**：支持 Qwen3 / Qwen3.5 JSON 与 XML 工具格式、Gemma 4 格式；内置时间、计算器、联网搜索，以及文档工具。
 - **多步 Agent**：流式输出、工具循环、工具结果按动态 Token 预算压缩与 `read_document` 分页续读；`ChatTemplateGrammar` 约束解码及失败回退。
@@ -93,7 +94,7 @@ app/src/main/java/com/example/agentpad/
 └── ...
 app/src/main/cpp/                # geniex_mmap_bridge.cpp / geniex.h / CMakeLists.txt
 app/src/main/assets/skills/      # 文档 Agent 技能说明
-app/src/test/                    # 40 项 JVM 单元测试
+app/src/test/                    # 46 项 JVM 单元测试
 ```
 
 ---
@@ -109,7 +110,7 @@ app/src/test/                    # 40 项 JVM 单元测试
 ### 构建与测试
 
 ```bash
-# 运行全部单元测试（40 项）
+# 运行全部单元测试（46 项）
 ./gradlew :app:testDebugUnitTest
 
 # 构建 Debug APK
@@ -124,7 +125,7 @@ Windows 下可使用 `gradlew.bat`。若 Gradle 找不到 JDK，请设置 `JAVA_
 
 ### 使用本地模型
 1. 打开「模型设置 → 本地模型」，在预设列表选择模型（如 Qwen3-4B Q4_0）点击部署，等待下载并自动冷加载/预热。
-2. 或在「引擎与参数」中选择导入本地 `.gguf` 文件（支持同时导入 mmap / tokenizer 配置）。
+2. 或在「本地 GGUF 导入」卡片中选择主模型 `.gguf` 文件，图文（VLM）模型再选择可选的 `mmproj.gguf` 投影文件，然后点「开始导入」（自动复制到应用私有目录、导入、加载并试跑）。
 3. 新建对话，在输入区模型芯片选择已部署本地模型即可提问；VLM 模型支持附加图片，开启工具后可使用文档 Agent。
 
 > 模型文件体积较大，不随仓库分发；请通过应用内下载或自行准备兼容的 GGUF 文件。
@@ -133,7 +134,7 @@ Windows 下可使用 `gradlew.bat`。若 Gradle 找不到 JDK，请设置 `JAVA_
 
 ## 下载
 
-- **Releases**：前往 [Releases](../../releases) 页面下载 `AgentPad-v0.1.0.apk`。
+- **Releases**：前往 [Releases](../../releases) 页面下载最新 `AgentPad-v0.2.0.apk`（上一版本 `AgentPad-v0.1.0.apk` 仍可在 Releases 中获取）。
 - 该 APK 为 Release 构建并使用 Android 调试证书签名，适合侧载体验；如需发布到应用商店请替换为自有签名。
 - 支持 Android 8.0（API 27）及以上 `arm64-v8a` 设备。
 
@@ -141,7 +142,7 @@ Windows 下可使用 `gradlew.bat`。若 Gradle 找不到 JDK，请设置 `JAVA_
 
 ## 测试
 
-仓库包含 40 项 JVM 单元测试，覆盖：
+仓库包含 46 项 JVM 单元测试，覆盖：
 
 - OOXML 解析、无损修改、从零创建与段落快照编号（`OfficeEngineTest`、`OoxmlBuilderTest`）
 - 本地采样与输出预算、工具上下文压缩（`LocalSamplingTest`、`ToolContextBudgetTest`）
@@ -149,6 +150,7 @@ Windows 下可使用 `gradlew.bat`。若 Gradle 找不到 JDK，请设置 `JAVA_
 - 工具参数解析与确认/信任策略（`LocalToolsTest`、`ToolConfirmationTest`）
 - 参数边界与持久化（`LocalParamsTest`）、网络与设置安全（`SecurityTest`）
 - VLM 媒体缓存（`VlmMediaCacheTest`）、文档文件名校验（`DocumentSanitizeTest`）
+- GGUF 导入草稿与 mmproj 文件名校验（`LocalGgufDraftTest`）
 
 ```bash
 ./gradlew :app:testDebugUnitTest

@@ -33,6 +33,8 @@ import com.example.agentpad.data.LocalCompute
 import com.example.agentpad.data.LocalDeployState
 import com.example.agentpad.data.LocalDeviceInfo
 import com.example.agentpad.data.LocalEngine
+import com.example.agentpad.data.LocalGgufFile
+import com.example.agentpad.data.LocalGgufImportDraft
 import com.example.agentpad.data.LocalFit
 import com.example.agentpad.data.LocalInstalledModel
 import com.example.agentpad.data.LocalLoadInfo
@@ -71,7 +73,10 @@ import com.example.agentpad.data.office.DocumentUiState
 import com.example.agentpad.data.office.executeAgentTool
 import com.example.agentpad.data.buildToolConfirmation
 import com.example.agentpad.data.cleanupStaleGenieXMediaCache
+import com.example.agentpad.data.combinedGgufImportBytes
 import com.example.agentpad.data.detectGgufQuant
+import com.example.agentpad.data.isMmprojFileName
+import com.example.agentpad.data.normalizeMmprojStagedName
 import com.example.agentpad.data.fileTreeSize
 import com.example.agentpad.data.LocalParamBounds
 import com.example.agentpad.data.PowerMode
@@ -176,6 +181,8 @@ data class AppUiState(
     val localStorageBytes: Long = 0L,
     val localHint: String = "",
     val localDeploy: LocalDeployState = LocalDeployState(),
+    /** 「本地 GGUF 导入」卡片的选择草稿：主模型必选、mmproj 可选，导入成功后清空。 */
+    val localGgufDraft: LocalGgufImportDraft = LocalGgufImportDraft(),
     val localRefreshing: Boolean = false,
     val localUninstalling: Boolean = false,
     val localReloading: Boolean = false,
@@ -2269,11 +2276,67 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 从系统文件选择器导入本地 GGUF：复制到应用缓存 → GenieX LOCALFS 导入到私有目录 → 自动加载并试跑。 */
-    fun importLocalGguf(uri: Uri) {
+    /** 查询系统文件选择器返回的 Uri 的显示名与大小（失败时回退默认值）。 */
+    private fun queryGgufFile(uri: Uri, fallbackName: String): LocalGgufFile {
+        val resolver = app.contentResolver
+        var displayName = fallbackName
+        var size = -1L
+        runCatching {
+            resolver.query(uri, null, null, null, null)?.use { c ->
+                val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                if (c.moveToFirst()) {
+                    if (nameIdx >= 0) c.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
+                }
+            }
+        }
+        return LocalGgufFile(uri = uri, name = displayName, sizeBytes = size)
+    }
+
+    /** 在「本地 GGUF 导入」卡片中选择主模型文件（可选 mmproj 文件保持已选状态）。 */
+    fun pickLocalGgufMain(uri: Uri) {
+        val file = queryGgufFile(uri, "本地模型.gguf")
+        if (!file.name.lowercase(Locale.US).endsWith(".gguf")) {
+            toast("请选择 .gguf 格式的模型文件")
+            return
+        }
+        if (isMmprojFileName(file.name)) {
+            toast("「${file.name}」看起来是 mmproj 多模态投影文件，请选择主模型；mmproj 请用下方「选择 mmproj 文件（可选）」")
+            return
+        }
+        _state.update { it.copy(localGgufDraft = it.localGgufDraft.copy(main = file)) }
+    }
+
+    /** 在「本地 GGUF 导入」卡片中选择可选的 mmproj 多模态投影文件（需与主模型一起导入）。 */
+    fun pickLocalGgufMmproj(uri: Uri) {
+        val file = queryGgufFile(uri, "mmproj.gguf")
+        if (!file.name.lowercase(Locale.US).endsWith(".gguf")) {
+            toast("请选择 .gguf 格式的 mmproj 文件（如 mmproj-F16.gguf）")
+            return
+        }
+        if (!isMmprojFileName(file.name)) {
+            toast("请选择 mmproj 多模态投影文件（文件名通常包含 mmproj，如 mmproj-F16.gguf）")
+            return
+        }
+        val main = _state.value.localGgufDraft.main
+        if (main.picked && main.uri == uri) {
+            toast("mmproj 不能与主模型为同一个文件")
+            return
+        }
+        _state.update { it.copy(localGgufDraft = it.localGgufDraft.copy(mmproj = file)) }
+    }
+
+    /** 清空「本地 GGUF 导入」卡片中已选的 mmproj 文件（主模型选择保留）。 */
+    fun clearLocalGgufMmproj() {
+        _state.update { it.copy(localGgufDraft = it.localGgufDraft.copy(mmproj = LocalGgufFile())) }
+    }
+
+    /** 开始导入卡片中选择的 GGUF（主模型 + 可选 mmproj）：复制到应用缓存 → GenieX LOCALFS 导入 → 自动加载并试跑。 */
+    fun startLocalGgufImport() {
         val s = _state.value
-        val d = s.localDeploy
-        if (d.phase.isBusy()) {
+        val draft = s.localGgufDraft
+        if (s.localDeploy.phase.isBusy()) {
             toast("已有部署任务进行中，请等待完成或先取消")
             return
         }
@@ -2286,46 +2349,52 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
             toast(device?.unsupportedReason ?: "当前设备不支持本地推理")
             return
         }
-        val resolver = app.contentResolver
-        var displayName = "本地模型.gguf"
-        var size = -1L
-        runCatching {
-            resolver.query(uri, null, null, null, null)?.use { c ->
-                val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
-                if (c.moveToFirst()) {
-                    if (nameIdx >= 0) c.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
-                    if (sizeIdx >= 0) size = c.getLong(sizeIdx)
-                }
-            }
-        }
-        if (!displayName.lowercase(Locale.US).endsWith(".gguf")) {
-            toast("请选择 .gguf 格式的模型文件")
+        val main = draft.main
+        if (!main.picked || main.uri == null) {
+            toast("请先选择 .gguf 主模型文件")
             return
         }
-        if (size > 0L) {
-            val fit = device.fitForGguf(size)
+        val mmproj = draft.mmproj.takeIf { it.picked }
+        if (mmproj != null && mmproj.uri == main.uri) {
+            toast("mmproj 不能与主模型为同一个文件")
+            return
+        }
+        val totalSize = combinedGgufImportBytes(main.sizeBytes, mmproj?.sizeBytes)
+        if (totalSize > 0L) {
+            // 主模型 + mmproj 合计大小按同一规则判断存储 / 内存适配
+            val fit = device.fitForGguf(totalSize)
             if (!fit.deployable) {
                 toast("无法导入：${fit.label}")
                 return
             }
         }
+        val mainUri = main.uri!!
+        val mmprojUri = mmproj?.uri
+        val mainName = main.name
+        val mmprojName = mmproj?.name
         localDeployJob?.cancel()
         _state.update {
             it.copy(
                 localDeploy = LocalDeployState(
                     targetId = "gguf:${SystemClock.elapsedRealtime()}",
-                    targetName = displayName,
+                    targetName = mainName,
                     phase = LocalPhase.IMPORTING,
-                    message = "复制 GGUF 到应用缓存…",
-                    totalBytes = size.coerceAtLeast(0L),
+                    message = if (mmprojName != null) "复制 GGUF 与 mmproj 到应用缓存…" else "复制 GGUF 到应用缓存…",
+                    totalBytes = totalSize.coerceAtLeast(0L),
                 ),
             )
         }
-        localDeployJob = viewModelScope.launch { runDeployGguf(uri, displayName, size) }
+        localDeployJob = viewModelScope.launch { runDeployGguf(mainUri, mainName, main.sizeBytes, mmprojUri, mmprojName ?: "", mmproj?.sizeBytes ?: -1L) }
     }
 
-    private suspend fun runDeployGguf(uri: Uri, fileName: String, knownSize: Long) {
+    private suspend fun runDeployGguf(
+        uri: Uri,
+        fileName: String,
+        knownSize: Long,
+        mmprojUri: Uri?,
+        mmprojFileName: String,
+        mmprojSize: Long,
+    ) {
         val targetId = _state.value.localDeploy.targetId
         val targetName = _state.value.localDeploy.targetName
         fun update(transform: (LocalDeployState) -> LocalDeployState) {
@@ -2350,46 +2419,69 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         val modelKey = "local/${safeBase.lowercase(Locale.US)}-$stamp"
         val stagingDir = File(stagingRoot, modelKey.substringAfter('/')).apply { mkdirs() }
         val stagedFile = File(stagingDir, fileName.replace(Regex("[/\\\\]"), "_"))
+        val hasMmproj = mmprojUri != null
+        // GenieX LOCALFS 按目录内 mmproj-*.gguf 推断 VLM 布局，因此统一规范化为 mmproj-<name>.gguf。
+        val stagedMmproj = if (hasMmproj) File(stagingDir, normalizeMmprojStagedName(mmprojFileName)) else null
+        val totalExpected = maxOf(knownSize, 0L) + if (hasMmproj) maxOf(mmprojSize, 0L) else 0L
         try {
             withContext(Dispatchers.IO) { geniexEngine.initialize() }.getOrThrow()
             currentCoroutineContext().ensureActive()
 
-            update { it.copy(phase = LocalPhase.IMPORTING, message = "复制 GGUF 到应用缓存…", downloadedBytes = 0L) }
+            update {
+                it.copy(
+                    phase = LocalPhase.IMPORTING,
+                    message = if (hasMmproj) "复制 GGUF 与 mmproj 到应用缓存…" else "复制 GGUF 到应用缓存…",
+                    downloadedBytes = 0L,
+                    totalBytes = totalExpected,
+                )
+            }
             var copied = 0L
-            withContext(Dispatchers.IO) {
-                val input = app.contentResolver.openInputStream(uri) ?: throw IOException("无法读取所选文件")
-                input.use { ins ->
-                    stagedFile.outputStream().use { outs ->
-                        val buf = ByteArray(1 shl 20)
-                        var lastTime = SystemClock.elapsedRealtime()
-                        var lastBytes = 0L
-                        var speed = 0L
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val n = ins.read(buf)
-                            if (n <= 0) break
-                            outs.write(buf, 0, n)
-                            copied += n
-                            val now = SystemClock.elapsedRealtime()
-                            if (now - lastTime >= 400L) {
-                                val inst = ((copied - lastBytes) * 1000L / (now - lastTime).coerceAtLeast(1L)).coerceAtLeast(0L)
-                                speed = if (speed == 0L) inst else (speed * 2L + inst) / 3L
-                                lastTime = now
-                                lastBytes = copied
-                                update {
-                                    it.copy(
-                                        phase = LocalPhase.IMPORTING,
-                                        downloadedBytes = copied,
-                                        totalBytes = maxOf(it.totalBytes, copied),
-                                        speedBytes = speed,
-                                    )
+            suspend fun copySelected(srcUri: Uri, dst: File, label: String) {
+                withContext(Dispatchers.IO) {
+                    val input = app.contentResolver.openInputStream(srcUri) ?: throw IOException("无法读取所选$label")
+                    input.use { ins ->
+                        dst.outputStream().use { outs ->
+                            val buf = ByteArray(1 shl 20)
+                            var lastTime = SystemClock.elapsedRealtime()
+                            var lastBytes = copied
+                            var speed = 0L
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val n = ins.read(buf)
+                                if (n <= 0) break
+                                outs.write(buf, 0, n)
+                                copied += n
+                                val now = SystemClock.elapsedRealtime()
+                                if (now - lastTime >= 400L) {
+                                    val inst = ((copied - lastBytes) * 1000L / (now - lastTime).coerceAtLeast(1L)).coerceAtLeast(0L)
+                                    speed = if (speed == 0L) inst else (speed * 2L + inst) / 3L
+                                    lastTime = now
+                                    lastBytes = copied
+                                    update {
+                                        it.copy(
+                                            phase = LocalPhase.IMPORTING,
+                                            message = if (hasMmproj) "复制 GGUF 与 mmproj 到应用缓存…" else "复制 GGUF 到应用缓存…",
+                                            downloadedBytes = copied,
+                                            totalBytes = maxOf(it.totalBytes, copied),
+                                            speedBytes = speed,
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            if (copied <= 0L) throw IOException("所选文件为空")
+            copySelected(uri, stagedFile, "模型文件")
+            if (stagedFile.length() <= 0L) throw IOException("所选模型文件为空")
+            val mmprojBytes = if (hasMmproj && stagedMmproj != null) {
+                update { it.copy(message = "复制 mmproj 到应用缓存…", downloadedBytes = copied, totalBytes = maxOf(it.totalBytes, copied)) }
+                copySelected(mmprojUri!!, stagedMmproj, " mmproj 文件")
+                if (stagedMmproj.length() <= 0L) throw IOException("所选 mmproj 文件为空")
+                stagedMmproj.length()
+            } else {
+                0L
+            }
             currentCoroutineContext().ensureActive()
             if (knownSize <= 0L) {
                 val dev = _state.value.localDevice
@@ -2463,32 +2555,35 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
 
             val thinking = Regex("qwen3|qwq|deepseek-r1", RegexOption.IGNORE_CASE).containsMatchIn(fileName)
             val title = fileName.removeSuffix(".gguf").removeSuffix(".GGUF").take(28).ifBlank { safeBase }
-            val kind = if (loadInfo.modelType == "VLM") com.example.agentpad.data.LocalModelKind.VLM else com.example.agentpad.data.LocalModelKind.LLM
+            val kind = if (loadInfo.modelType == "VLM" || hasMmproj) com.example.agentpad.data.LocalModelKind.VLM else com.example.agentpad.data.LocalModelKind.LLM
             val profile = upsertLocalProfile(modelKey, title, nCtx, thinking, kind)
             refreshLocalSnapshot()
             val quantNote = detectedQuant?.let { q ->
                 if (q.startsWith("Q4_0")) " · 量化 $q（NPU 推荐）" else " · 量化 $q：非 Q4_0 在 NPU 路径可能回退或较慢"
             }.orEmpty()
+            val mmprojNote = if (hasMmproj) " · 已附带 mmproj（${stagedMmproj?.name ?: mmprojFileName}）" else ""
             val keepNote = " · 原始文件仍保留，SDK 已存副本（共约 2 倍空间），可自行清理原文件"
+            val totalCopied = copied.coerceAtLeast(stagedFile.length() + mmprojBytes)
             _state.update { st ->
                 st.copy(
                     localLastRun = stats,
                     localLoadedSummary = loadedSummary,
+                    localGgufDraft = LocalGgufImportDraft(),
                     localDeploy = LocalDeployState(
                         targetId = targetId,
                         targetName = targetName,
                         phase = LocalPhase.READY,
-                        message = "已就绪 · ${loadInfo.backendLabel}$quantNote$keepNote" +
+                        message = "已就绪 · ${loadInfo.backendLabel}$quantNote$mmprojNote$keepNote" +
                             (if (thermalSkip) " · 已跳过预热（设备发热）" else ""),
-                        downloadedBytes = copied,
-                        totalBytes = copied,
+                        downloadedBytes = totalCopied,
+                        totalBytes = totalCopied,
                         backendLabel = loadInfo.backendLabel,
                         profileId = profile.id,
                         stats = stats,
                     ),
                 )
             }
-            toast("GGUF 已导入并就绪：$title（${loadInfo.backendLabel}）$quantNote$keepNote")
+            toast("GGUF 已导入并就绪：$title（${loadInfo.backendLabel}）$quantNote$mmprojNote$keepNote")
         } catch (ce: CancellationException) {
             runCatching { stagingDir.deleteRecursively() }
             throw ce
@@ -2545,7 +2640,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         if (preset != null) {
             startLocalDeploy(preset)
         } else {
-            toast("请重新点击「选择 GGUF 文件」导入")
+            toast("请重新选择 GGUF 文件后点击「开始导入」")
         }
     }
 

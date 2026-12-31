@@ -4,21 +4,8 @@ package com.example.agentpad.data
 const val LOCAL_DEFAULT_OUTPUT_TOKENS: Int = 2048
 internal const val LOCAL_MIN_OUTPUT_TOKENS: Int = 256
 
-/** GenieX 本地模型家族：采样参数按 Qwen3 / Qwen3.5 / 其他模型区分。 */
+/** 本地模型家族：采样参数按 Qwen3 / Qwen3.5 / 其他模型区分。 */
 internal enum class LocalModelFamily { QWEN3, QWEN35, OTHER }
-
-/** 本地任务模式：普通对话 vs 严谨工具 / 编程 / JSON 提取任务。 */
-internal enum class LocalTaskMode { CHAT, STRICT }
-
-internal data class LocalSamplingPreset(
-    val temperature: Float,
-    val topP: Float,
-    val topK: Int,
-    val minP: Float,
-    val presencePenalty: Float,
-    val frequencyPenalty: Float,
-    val repetitionPenalty: Float,
-)
 
 internal fun localModelFamily(modelKey: String): LocalModelFamily {
     val k = modelKey.lowercase()
@@ -34,141 +21,6 @@ internal fun localRecommendedTemperature(modelKey: String, thinking: Boolean): F
     LocalModelFamily.QWEN35 -> if (thinking) 1.0f else 0.7f
     LocalModelFamily.QWEN3 -> if (thinking) 0.6f else 0.7f
     LocalModelFamily.OTHER -> 0.7f
-}
-
-private val STRICT_TASK_KEYWORDS = listOf(
-    "代码", "编程", "脚本", "算法", "正则", "函数定义", "函数调用", "报错", "编译", "调试", "单元测试", "重构",
-    "sql", "json", "xml", "yaml", "html", "css", "javascript", "typescript", "kotlin", "python", "java",
-    "c++", "c#", "rust", "golang", "shell", "bash", "powershell", "regex", "debug", "bug", "api 调用",
-    "接口文档", "数据结构", "复杂度",
-)
-
-/** 判断本轮任务是否属于严谨工具 / 编程 / 格式提取场景。 */
-internal fun classifyLocalTask(
-    modelKey: String,
-    latestUserText: String,
-    toolFollowUp: Boolean,
-    forceStrict: Boolean = false,
-): LocalTaskMode {
-    if (toolFollowUp || forceStrict) return LocalTaskMode.STRICT
-    val model = modelKey.lowercase()
-    if (model.contains("coder")) return LocalTaskMode.STRICT
-    val text = latestUserText.lowercase()
-    if (STRICT_TASK_KEYWORDS.any { text.contains(it) }) return LocalTaskMode.STRICT
-    return LocalTaskMode.CHAT
-}
-
-/** 按模型家族 / 思考开关 / 任务类型的自动推荐温度（用户留空时使用）。 */
-internal fun localAutoTemperature(family: LocalModelFamily, mode: LocalTaskMode, thinking: Boolean): Float = when (family) {
-    LocalModelFamily.QWEN35 -> when {
-        mode == LocalTaskMode.STRICT && !thinking -> 0.2f
-        mode == LocalTaskMode.STRICT -> 0.6f
-        thinking -> 1.0f
-        else -> 0.7f
-    }
-    LocalModelFamily.QWEN3 -> when {
-        mode == LocalTaskMode.STRICT && !thinking -> 0.2f
-        mode == LocalTaskMode.STRICT -> 0.6f
-        thinking -> 0.6f
-        else -> 0.7f
-    }
-    LocalModelFamily.OTHER -> if (mode == LocalTaskMode.STRICT) 0.2f else 0.7f
-}
-
-/**
- * 本地采样预设：
- * - 所有覆盖项为 null 时按 Qwen3 / Qwen3.5 / 其他模型 + 思考 / 任务模式自动推荐；
- * - profile 中显式填写的 temperature / topP / topK / minP / repetition / presence / frequency 直接生效（仅做安全范围校验）；
- * - 工具回传 / JSON 提取等 STRICT 任务在未显式覆盖时使用低温低发散推荐值。
- */
-internal fun localSamplingPreset(
-    family: LocalModelFamily,
-    mode: LocalTaskMode,
-    thinking: Boolean,
-    profileTemperature: Float?,
-    overrideMinP: Float?,
-    overridePresencePenalty: Float?,
-    overrideTopP: Float? = null,
-    overrideTopK: Int? = null,
-    overrideRepetitionPenalty: Float? = null,
-    overrideFrequencyPenalty: Float? = null,
-): LocalSamplingPreset {
-    val temperature = (profileTemperature ?: localAutoTemperature(family, mode, thinking)).coerceIn(0f, 2f)
-    var topP = 0.9f
-    var topK = 40
-    var defaultPresence = 0f
-    var repetition = 1.05f
-    when (family) {
-        LocalModelFamily.QWEN35 -> {
-            repetition = 1f
-            when {
-                mode == LocalTaskMode.STRICT && !thinking -> {
-                    topP = 0.8f
-                    topK = 20
-                    defaultPresence = 0f
-                }
-                mode == LocalTaskMode.STRICT -> {
-                    // 精确编程 / 工具任务思考模式：官方推荐 0.6 / 0.95 / 20，presence 0 避免破坏代码
-                    topP = 0.95f
-                    topK = 20
-                    defaultPresence = 0f
-                }
-                thinking -> {
-                    topP = 0.95f
-                    topK = 20
-                    defaultPresence = 1.5f
-                }
-                else -> {
-                    topP = 0.8f
-                    topK = 20
-                    defaultPresence = 1.5f
-                }
-            }
-        }
-        LocalModelFamily.QWEN3 -> {
-            repetition = 1f
-            when {
-                mode == LocalTaskMode.STRICT && !thinking -> {
-                    topP = 0.8f
-                    topK = 20
-                    defaultPresence = 0f
-                }
-                mode == LocalTaskMode.STRICT -> {
-                    topP = 0.95f
-                    topK = 20
-                    defaultPresence = 0f
-                }
-                thinking -> {
-                    // Qwen3 思考模式官方推荐 TopP=0.95, TopK=20, MinP=0
-                    topP = 0.95f
-                    topK = 20
-                    defaultPresence = 0f
-                }
-                else -> {
-                    // Qwen3 非思考模式官方推荐 TopP=0.8, TopK=20, MinP=0
-                    topP = 0.8f
-                    topK = 20
-                    defaultPresence = 0f
-                }
-            }
-        }
-        else -> {
-            if (mode == LocalTaskMode.STRICT) {
-                topP = 0.8f
-                topK = 20
-            }
-        }
-    }
-    return LocalSamplingPreset(
-        temperature = temperature,
-        topP = (overrideTopP ?: topP).coerceIn(LocalParamBounds.TOP_P_MIN, LocalParamBounds.TOP_P_MAX),
-        topK = (overrideTopK ?: topK).coerceIn(LocalParamBounds.TOP_K_MIN, LocalParamBounds.TOP_K_MAX),
-        minP = (overrideMinP ?: 0f).coerceIn(LocalParamBounds.MIN_P_MIN, LocalParamBounds.MIN_P_MAX),
-        presencePenalty = (overridePresencePenalty ?: defaultPresence).coerceIn(LocalParamBounds.PENALTY_MIN, LocalParamBounds.PENALTY_MAX),
-        frequencyPenalty = (overrideFrequencyPenalty ?: 0f).coerceIn(LocalParamBounds.PENALTY_MIN, LocalParamBounds.PENALTY_MAX),
-        repetitionPenalty = (overrideRepetitionPenalty ?: repetition)
-            .coerceIn(LocalParamBounds.REPETITION_PENALTY_MIN, LocalParamBounds.REPETITION_PENALTY_MAX),
-    )
 }
 
 /** 单条工具结果的保守 token 上限（无上下文参数时的默认值；实际预算由 [toolResultTokenBudget] 动态计算）。 */
@@ -301,18 +153,6 @@ internal fun paginateTextByTokens(
     return build(end)
 }
 
-/** 组装 read_document 结果：文档元信息前缀 + 按 token 预算分页后的正文；总估算不超过 [tokenBudget]。 */
-internal fun formatPaginatedReadResult(
-    prefix: String,
-    body: String,
-    offset: Int = 0,
-    tokenBudget: Int = DEFAULT_READ_DOCUMENT_TOKEN_BUDGET,
-): String {
-    val budget = tokenBudget.coerceAtLeast(MIN_TOOL_RESULT_TOKENS)
-    val bodyBudget = (budget - estimateTokens(prefix)).coerceAtLeast(48)
-    return prefix + paginateTextByTokens(body, offset, bodyBudget, label = "文档内容")
-}
-
 /** 历史工具轮渐进压缩结果（索引对应原 turns 列表下标）。 */
 internal data class HistoryCompressionPlan(
     val replacements: Map<Int, String>,
@@ -412,4 +252,16 @@ internal fun localOutputBudget(
     val available = ctx - promptTokens.coerceAtLeast(0) - safety
     if (available <= 0) return 0
     return minOf(desired, available)
+}
+
+/** 组装 read_document 结果：文档元信息前缀 + 按 token 预算分页后的正文；总估算不超过 [tokenBudget]。 */
+internal fun formatPaginatedReadResult(
+    prefix: String,
+    body: String,
+    offset: Int = 0,
+    tokenBudget: Int = DEFAULT_READ_DOCUMENT_TOKEN_BUDGET,
+): String {
+    val budget = tokenBudget.coerceAtLeast(MIN_TOOL_RESULT_TOKENS)
+    val bodyBudget = (budget - estimateTokens(prefix)).coerceAtLeast(48)
+    return prefix + paginateTextByTokens(body, offset, bodyBudget, label = "文档内容")
 }

@@ -13,12 +13,12 @@ android {
         applicationId = "com.example.agentpad"
         minSdk = 27
         targetSdk = 37
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        // GenieX 全量 AAR 只提供 arm64-v8a 原生库
+        // MobiInfer 及 ggml/llama 原生库只提供 arm64-v8a
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -27,17 +27,26 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            // 只保留本项目目标设备所需的 HTP 架构变体（v79 = 骁龙 8 Elite / SM8750）。
+            // 换到其它骁龙芯片（v73 = 8 Gen 2、v75 = 8 Gen 3、v81/v85 = 更新旗舰）时改 gradle.properties 的
+            // agentpad.htpArch，或设为 all 打包全部 5 套变体（APK 约多 5.8 MB）。
+            val keepHtp = (project.findProperty("agentpad.htpArch") as? String)?.trim().orEmpty()
+            if (keepHtp.isNotEmpty() && !keepHtp.equals("all", ignoreCase = true)) {
+                listOf("v73", "v75", "v79", "v81", "v85")
+                    .filter { !it.equals(keepHtp, ignoreCase = true) }
+                    .forEach { arch ->
+                        excludes += "**/libggml-htp-$arch.so"
+                        excludes += "**/libggml-htp-img-$arch.so"
+                    }
+            }
+        }
+        resources {
+            // pdfbox-android 间接引入的 BouncyCastle 携带 8 MB 的后量子算法查表数据（pqc/*.properties），
+            // 应用从不使用这些算法；只排除资源文件（不影响类与普通 PDF 加解密）。
+            excludes += "org/bouncycastle/**"
         }
     }
 
-    // GenieX mmap 桥接（调用 libgeniex.so C API，按需传入 load_mode=mmap）
-    ndkVersion = "28.2.13676358"
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
-        }
-    }
 
     buildTypes {
         release {
@@ -45,6 +54,8 @@ android {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
             }
+            // 个人侧载：使用调试签名，便于直接安装 release（R8 压缩后体积显著小于 debug）
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
     compileOptions {
@@ -57,17 +68,15 @@ android {
 }
 
 dependencies {
-    // 本地 AI 推理：GenieX Android SDK 全量 AAR（llama.cpp NPU/GPU/CPU + QAIRT/QNN，见 docs/本地AI部署方案.md）
-    implementation(files("libs/geniex-android-aar-v0.13.0.aar"))
 
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
-    implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.okhttp)
@@ -76,6 +85,4 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation("org.json:json:20240303")
-    debugImplementation(libs.androidx.compose.ui.tooling)
-    debugImplementation(libs.androidx.compose.ui.tooling.preview)
 }

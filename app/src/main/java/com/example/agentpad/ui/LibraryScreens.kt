@@ -81,7 +81,7 @@ fun LibraryScreen(state: AppUiState, vm: AppViewModel, widthClass: WidthClass, o
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item {
-                InfoNote("支持 TXT / MD / CSV / JSON / 代码、Word(.docx)、Excel(.xlsx)、PPT(.pptx)、文本型 PDF、图片（PNG / JPG / WebP 等）；单文件 ≤ 20MB，文本最多提取 12 万字。旧版 .doc / .xls / .ppt 请先另存为新格式。")
+                InfoNote("支持 TXT / Markdown( MD ) / HTML / JSON / YAML / XML / CSS / JS / 各类代码与配置、Word(.docx)、Excel(.xlsx)、PPT(.pptx)、PDF、图片（PNG / JPG / WebP / GIF 等）；单文件 ≤ 20MB，文本最多提取 12 万字。旧版 .doc / .xls / .ppt 请先另存为新格式。导入后 HTML / JSON / Markdown / 文本代码 / 图片 / PDF 可在右侧栏以标签页预览，也可随时点「在侧栏预览」重新打开。")
             }
             if (state.pendingFiles.isNotEmpty()) {
                 item {
@@ -181,6 +181,7 @@ private fun FileCard(file: AttachmentRef, expanded: Boolean, onToggle: () -> Uni
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             TextAction(if (expanded) "收起预览" else "预览正文", onClick = onToggle)
+            TextAction("在侧栏预览", onClick = { vm.openFilePreview(file) })
             TextAction("删除", onClick = { vm.deleteFile(file.id) }, tint = cs.error)
             PillButton("附加到对话", primary = true, onClick = { vm.attachFile(file.id) })
         }

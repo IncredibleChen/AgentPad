@@ -14,14 +14,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlin.math.max
 
 @Immutable
@@ -37,43 +40,38 @@ val LocalGlass = compositionLocalOf { GlassInfo() }
  * 用多层径向渐变叠加实现柔和过渡（API 26+ 通用，无需 RenderEffect / 外部库）。
  */
 @Composable
-fun LiquidBackground(dark: Boolean, modifier: Modifier = Modifier) {
-    val transition = rememberInfiniteTransition(label = "liquid_aurora")
-    val t1 by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(19000, easing = LinearEasing), RepeatMode.Reverse),
-        label = "t1",
-    )
-    val t2 by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(23000, easing = LinearEasing), RepeatMode.Reverse),
-        label = "t2",
-    )
-    val t3 by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(17000, easing = LinearEasing), RepeatMode.Reverse),
-        label = "t3",
-    )
+fun LiquidBackground(dark: Boolean, accent: Color? = null, modifier: Modifier = Modifier) {
+    // 低帧率推进（约 5fps）：极光仍缓慢流动，但重绘负载降一个数量级，避免与 NPU / DMA 抢 GPU/CPU 与发热
+    val t by produceState(0f) {
+        val start = System.nanoTime()
+        while (true) {
+            delay(200)
+            value = ((System.nanoTime() - start) % 60_000_000_000L) / 60_000_000_000f
+        }
+    }
+    fun tri(x: Float): Float {
+        val m = x - kotlin.math.floor(x)
+        return 1f - kotlin.math.abs(2f * m - 1f)
+    }
+    val t1 = tri(t)
+    val t2 = tri(t * 0.83f + 0.31f)
+    val t3 = tri(t * 1.17f + 0.63f)
     Canvas(modifier.fillMaxSize()) {
         val w = size.width
         val h = size.height
         val m = max(w, h)
         drawRect(
             brush = Brush.verticalGradient(
-                if (dark) listOf(Color(0xFF06090E), Color(0xFF0A121B), Color(0xFF070A10))
-                else listOf(Color(0xFFF1F6FC), Color(0xFFE9F2FB), Color(0xFFF6F0FB))
+                if (dark) listOf(Color(0xFF070A12), Color(0xFF0B1322), Color(0xFF070A12))
+                else listOf(Color(0xFFF3F6FB), Color(0xFFEAF0F9), Color(0xFFF5F2FA))
             )
         )
-        // 深色：青绿 / 蓝 / 紫 / 玫红 / 暖金；浅色：同色系但更柔和通透
-        val teal = if (dark) Color(0xFF16C7B2) else Color(0xFF7FE7DA)
-        val blue = if (dark) Color(0xFF3B82F6) else Color(0xFF9CC8FF)
-        val violet = if (dark) Color(0xFF8B5CF6) else Color(0xFFC9B8FF)
-        val rose = if (dark) Color(0xFFF472B6) else Color(0xFFFBB6D3)
-        val amber = if (dark) Color(0xFFF59E0B) else Color(0xFFFDE3A7)
-        val baseAlpha = if (dark) 0.52f else 0.62f
+        // 纯粹的冷色基底：只保留三团大而柔的光晕；主色跟随用户选择的主题色，其余两团与其调和，低饱和不抢内容
+        val a = accent ?: Color(0xFF14B8A6)
+        val c1 = a
+        val c2 = lerp(a, Color(0xFF3B82F6), 0.55f)
+        val c3 = lerp(a, Color(0xFF6366F1), 0.50f)
+        val baseAlpha = if (dark) 0.34f else 0.46f
 
         fun blob(cx: Float, cy: Float, radius: Float, color: Color, alpha: Float) {
             val c = Offset(cx, cy)
@@ -81,7 +79,7 @@ fun LiquidBackground(dark: Boolean, modifier: Modifier = Modifier) {
                 brush = Brush.radialGradient(
                     colorStops = arrayOf(
                         0f to color.copy(alpha = alpha),
-                        0.45f to color.copy(alpha = alpha * 0.55f),
+                        0.45f to color.copy(alpha = alpha * 0.5f),
                         1f to Color.Transparent,
                     ),
                     center = c,
@@ -92,17 +90,15 @@ fun LiquidBackground(dark: Boolean, modifier: Modifier = Modifier) {
             )
         }
 
-        blob(w * (0.08f + 0.26f * t1), h * (0.12f + 0.12f * t2), m * 0.62f, teal, baseAlpha)
-        blob(w * (0.94f - 0.22f * t2), h * (0.18f + 0.20f * t3), m * 0.56f, blue, baseAlpha * 0.88f)
-        blob(w * (0.50f + 0.34f * t3), h * (0.98f - 0.18f * t1), m * 0.66f, violet, baseAlpha * 0.80f)
-        blob(w * (0.06f + 0.16f * t2), h * (0.90f - 0.12f * t3), m * 0.46f, rose, baseAlpha * 0.65f)
-        blob(w * (0.88f - 0.12f * t1), h * (0.80f + 0.10f * t2), m * 0.42f, amber, baseAlpha * 0.42f)
+        blob(w * (0.10f + 0.14f * t1), h * (0.14f + 0.08f * t2), m * 0.70f, c1, baseAlpha * 0.85f)
+        blob(w * (0.92f - 0.12f * t2), h * (0.20f + 0.12f * t3), m * 0.66f, c2, baseAlpha)
+        blob(w * (0.50f + 0.18f * t3), h * (0.98f - 0.10f * t1), m * 0.74f, c3, baseAlpha * 0.9f)
 
         // 顶部斜向柔光，模拟玻璃上的镜面反射
         drawRect(
             brush = Brush.linearGradient(
                 colors = listOf(
-                    Color.White.copy(alpha = if (dark) 0.07f else 0.30f),
+                    Color.White.copy(alpha = if (dark) 0.09f else 0.32f),
                     Color.Transparent,
                     Color.Transparent,
                 ),

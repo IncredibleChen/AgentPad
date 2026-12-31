@@ -1,5 +1,6 @@
 package com.example.agentpad.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,6 +26,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -35,7 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +52,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.foundation.focusable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -70,12 +74,8 @@ import com.example.agentpad.AppViewModel
 import com.example.agentpad.Destination
 import com.example.agentpad.data.Conversation
 import com.example.agentpad.data.LocalBackend
-import com.example.agentpad.data.LocalPhase
-import com.example.agentpad.data.formatEta
 import com.example.agentpad.data.localEffortOf
-import com.example.agentpad.data.formatSpeed
 import com.example.agentpad.data.formatStorage
-import com.example.agentpad.data.isBusy
 import com.example.agentpad.ui.theme.AgentPadTheme
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -86,7 +86,8 @@ enum class WidthClass { COMPACT, MEDIUM, EXPANDED }
 
 @Composable
 fun AppRoot(vm: AppViewModel) {
-    val state by vm.state.collectAsState()
+    // 仅在界面处于 STARTED 及以上时收集：应用退到后台后停止订阅，避免每帧流式/状态更新触发无效重组
+    val state by vm.state.collectAsStateWithLifecycle()
     val width = LocalConfiguration.current.screenWidthDp
     val widthClass = remember(width) {
         when {
@@ -102,8 +103,20 @@ fun AppRoot(vm: AppViewModel) {
     LaunchedEffect(state.destination) {
         runCatching { rootFocus.requestFocus() }
     }
-    AgentPadTheme(mode = state.settings.theme, liquidGlass = state.settings.liquidGlass) {
+    AgentPadTheme(
+        mode = state.settings.theme,
+        liquidGlass = state.settings.liquidGlass,
+        accent = com.example.agentpad.ui.theme.resolveThemeAccent(state.settings.themeAccent, state.settings.themeAccentCustom),
+    ) {
         val cs = MaterialTheme.colorScheme
+        // 系统返回键：在二级页面（设置 / 资料库 / 模型设置等）回到对话，而不是直接退出应用；
+        // 窄屏 / 中屏打开的右侧栏也可用返回键关闭（宽屏为常驻分栏，不拦截）。
+        BackHandler(enabled = state.destination != Destination.CHAT) {
+            vm.navigate(Destination.CHAT)
+        }
+        BackHandler(enabled = state.destination == Destination.CHAT && state.auxOpen && widthClass != WidthClass.EXPANDED) {
+            vm.closeAux()
+        }
         Box(
             Modifier
                 .fillMaxSize()
@@ -236,7 +249,6 @@ fun AppRoot(vm: AppViewModel) {
                     AuxPanel(state, vm, Modifier.fillMaxSize(), onClose = { vm.closeAux() })
                 }
             }
-            LocalDeployMiniBar(state, vm)
         }
         if (shortcutsOpen) {
             ShortcutHelpDialog(onDismiss = { shortcutsOpen = false })
@@ -248,81 +260,6 @@ fun AppRoot(vm: AppViewModel) {
                 onDeny = { vm.respondToolConfirm(false) },
                 onTrustAll = { vm.trustAndAutoExecuteAll() },
             )
-        }
-    }
-}
-
-/** 离开本地模型页时的下载 / 导入迷你进度条：显示实时进度、网速与剩余时间，点击返回并展开下载卡。 */
-@Composable
-private fun LocalDeployMiniBar(state: AppUiState, vm: AppViewModel) {
-    val draft = state.localDeploy
-    val running = draft.phase == LocalPhase.DOWNLOADING || draft.phase == LocalPhase.IMPORTING
-    if (!running) return
-    // 本地模型页内已有内联进度卡（展开或收起），不重复显示浮层
-    if (state.destination == Destination.API && state.modelTab == 1) return
-    val cs = MaterialTheme.colorScheme
-    Box(
-        Modifier
-            .fillMaxSize()
-            .navigationBarsPadding()
-            .padding(start = 16.dp, end = 16.dp, bottom = 86.dp),
-        contentAlignment = Alignment.BottomCenter,
-    ) {
-        Row(
-            Modifier
-                .widthIn(max = 440.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(cs.surface)
-                .border(1.dp, cs.secondary.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
-                .clickable {
-                    vm.setLocalDeployCollapsed(false)
-                    vm.openModelSettings(1)
-                }
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(AppIcons.Download, contentDescription = null, tint = cs.secondary, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(9.dp))
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        draft.targetName.ifBlank { if (draft.phase == LocalPhase.DOWNLOADING) "正在下载本地模型" else "正在导入本地模型" },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = cs.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        "${(draft.progress * 100).toInt().coerceIn(0, 100)}%",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = cs.secondary,
-                    )
-                }
-                Spacer(Modifier.height(4.dp))
-                LinearProgressIndicator(
-                    progress = { draft.progress.coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
-                    color = cs.secondary,
-                    trackColor = cs.surfaceVariant,
-                )
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    buildString {
-                        append(if (draft.phase == LocalPhase.DOWNLOADING) "下载中" else "导入中")
-                        if (draft.speedBytes > 0L) append(" · ${formatSpeed(draft.speedBytes)}")
-                        draft.etaSeconds()?.let { append(" · 剩余 ${formatEta(it)}") }
-                        append(" · 点击查看")
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = cs.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-            Icon(AppIcons.ArrowUpRight, contentDescription = "查看下载进度", tint = cs.onSurfaceVariant, modifier = Modifier.size(15.dp))
         }
     }
 }
@@ -435,6 +372,29 @@ private fun SidebarContent(
 ) {
     val cs = MaterialTheme.colorScheme
     val savedDest = state.destination
+    var query by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<Conversation?>(null) }
+    val keyword = query.trim()
+    // 会话过滤 / 分组结果缓存：只在会话、分组或搜索词变化时重算，流式刷新等无关重组不再重复扫描全部会话
+    val recent = remember(state.conversations, keyword) {
+        state.conversations.filter {
+            it.project.isBlank() && (keyword.isEmpty() || it.title.contains(keyword, ignoreCase = true))
+        }
+    }
+    val groups = remember(state.conversations, state.projects, keyword) {
+        state.projects.map { project ->
+            val all = state.conversations.filter { it.project == project }
+            val nameMatches = keyword.isNotEmpty() && project.contains(keyword, ignoreCase = true)
+            project to when {
+                keyword.isEmpty() || nameMatches -> all
+                else -> all.filter { it.title.contains(keyword, ignoreCase = true) }
+            }
+        }.filter { (project, convs) ->
+            keyword.isEmpty() || project.contains(keyword, ignoreCase = true) || convs.isNotEmpty()
+        }
+    }
+    val noMatch = keyword.isNotEmpty() && recent.isEmpty() && groups.all { it.second.isEmpty() }
+
     Column(modifier.background(cs.surface).padding(horizontal = 12.dp, vertical = 10.dp)) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
@@ -470,13 +430,15 @@ private fun SidebarContent(
             Spacer(Modifier.width(6.dp))
             Text("新建任务", style = MaterialTheme.typography.labelLarge, color = cs.onPrimary)
         }
+        Spacer(Modifier.height(6.dp))
+        SidebarSearchField(value = query, onValueChange = { query = it })
         Spacer(Modifier.height(4.dp))
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
             item {
-                NavRow("专家 · 技能 · 连接器", AppIcons.Blocks, selected = savedDest == Destination.EXPERTS) {
+                NavRow("扩展中心", AppIcons.Blocks, selected = savedDest == Destination.EXPERTS) {
                     vm.navigate(Destination.EXPERTS)
                     onNavigate()
                 }
@@ -519,9 +481,8 @@ private fun SidebarContent(
                 }
             }
 
-            item { SectionLabel("最近") }
-            val recent = state.conversations.filter { it.project.isBlank() }
-            if (recent.isEmpty()) {
+            item { SectionLabel(if (keyword.isEmpty()) "最近" else "搜索结果") }
+            if (recent.isEmpty() && keyword.isEmpty()) {
                 item {
                     Text(
                         if (state.projects.isEmpty()) "暂无会话，点上方「新建任务」开始" else "未分组的会话为空",
@@ -540,15 +501,14 @@ private fun SidebarContent(
                         vm.selectConversation(conv.id)
                         onNavigate()
                     },
-                    onDelete = { vm.deleteConversation(conv.id) },
+                    onDelete = { deleteTarget = conv },
                 )
             }
 
-            if (state.projects.isNotEmpty()) {
+            if (groups.isNotEmpty()) {
                 item { SectionLabel("分组") }
-                state.projects.forEach { project ->
-                    val convs = state.conversations.filter { it.project == project }
-                    val expanded = state.expandedProject == project
+                groups.forEach { (project, convs) ->
+                    val expanded = state.expandedProject == project || keyword.isNotEmpty()
                     item(key = "proj_$project") {
                         ProjectGroupRow(
                             name = project,
@@ -577,10 +537,20 @@ private fun SidebarContent(
                                     vm.selectConversation(conv.id)
                                     onNavigate()
                                 },
-                                onDelete = { vm.deleteConversation(conv.id) },
+                                onDelete = { deleteTarget = conv },
                             )
                         }
                     }
+                }
+            }
+            if (noMatch) {
+                item {
+                    Text(
+                        "没有找到包含「${keyword.take(16)}」的会话",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                    )
                 }
             }
             item { Spacer(Modifier.height(6.dp)) }
@@ -601,15 +571,9 @@ private fun SidebarContent(
             onNavigate()
         }
         Spacer(Modifier.height(6.dp))
+        // 静态品牌信息（原先重复跳转「设置」，与上方入口重合，现仅作展示）
         Row(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .clickable {
-                    vm.navigate(Destination.SETTINGS)
-                    onNavigate()
-                }
-                .padding(horizontal = 6.dp, vertical = 6.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -626,16 +590,76 @@ private fun SidebarContent(
             Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
                 Text("本地用户", style = MaterialTheme.typography.labelMedium, color = cs.onSurface)
-                Text("BYOK 个人版", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
+                Text("BYOK 个人版 · 数据仅存本机", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
             }
+        }
+    }
+    deleteTarget?.let { conv ->
+        DeleteConversationDialog(
+            conv = conv,
+            onDismiss = { deleteTarget = null },
+            onConfirm = {
+                deleteTarget = null
+                vm.deleteConversation(conv.id)
+            },
+        )
+    }
+}
+
+/** 侧栏会话搜索框：按标题过滤「最近」与分组内会话。 */
+@Composable
+private fun SidebarSearchField(value: String, onValueChange: (String) -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(cs.surfaceVariant.copy(alpha = 0.6f))
+            .border(1.dp, cs.outlineVariant, RoundedCornerShape(10.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(AppIcons.Search, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(14.dp))
+        Spacer(Modifier.width(6.dp))
+        Box(Modifier.weight(1f)) {
+            if (value.isEmpty()) {
+                Text("搜索会话", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant.copy(alpha = 0.6f))
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.labelMedium.copy(color = cs.onSurface),
+                cursorBrush = SolidColor(cs.secondary),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (value.isNotEmpty()) {
             Icon(
-                imageVector = AppIcons.Settings,
-                contentDescription = "设置",
+                imageVector = AppIcons.Close,
+                contentDescription = "清空搜索",
                 tint = cs.onSurfaceVariant,
-                modifier = Modifier.size(17.dp),
+                modifier = Modifier.size(14.dp).clickable { onValueChange("") },
             )
         }
     }
+}
+
+/** 删除会话前的确认弹窗（删除不可恢复；避免误触侧栏小叉号直接丢失历史）。 */
+@Composable
+private fun DeleteConversationDialog(conv: Conversation, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("删除会话？") },
+        text = { Text("「${conv.title.take(24)}」的 ${conv.messages.size} 条消息与思考记录将被删除，且不可恢复。") },
+        confirmButton = {
+            TextAction(label = "删除", onClick = onConfirm, tint = cs.error)
+        },
+        dismissButton = {
+            TextAction(label = "取消", onClick = onDismiss)
+        },
+    )
 }
 
 @Composable
@@ -701,40 +725,56 @@ private fun ConversationRow(
             .clip(RoundedCornerShape(10.dp))
             .background(if (selected) cs.surfaceVariant else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(start = 10.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
+            .padding(start = 10.dp, end = 2.dp, top = 5.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (selected) {
             Box(Modifier.size(6.dp).clip(RoundedCornerShape(50)).background(cs.secondary))
             Spacer(Modifier.width(7.dp))
         }
-        Text(
-            conv.title,
-            style = MaterialTheme.typography.bodyMedium,
-            color = cs.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        Spacer(Modifier.width(4.dp))
-        Text(
-            relativeTime(conv.updatedAt),
-            style = MaterialTheme.typography.labelSmall,
-            color = cs.onSurfaceVariant.copy(alpha = 0.8f),
-            maxLines = 1,
-        )
+        // 两行布局：标题独占一行不再被时间 / 删除键挤到只剩几个字；时间与「已换出」放第二行
+        Column(Modifier.weight(1f)) {
+            Text(
+                conv.title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = cs.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (conv.swapped) {
+                    Text(
+                        "已换出",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.tertiary,
+                        maxLines = 1,
+                    )
+                }
+                Text(
+                    relativeTime(conv.updatedAt),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.onSurfaceVariant.copy(alpha = 0.8f),
+                    maxLines = 1,
+                )
+            }
+        }
+        // 删除热区放大到 40dp（原先 26dp 难以点准且无确认），点击后弹确认框
         Box(
-            Modifier.size(26.dp).clip(RoundedCornerShape(8.dp)).clickable(onClick = onDelete),
+            Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).clickable(onClick = onDelete),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = AppIcons.Close,
                 contentDescription = "删除会话",
                 tint = cs.onSurfaceVariant,
-                modifier = Modifier.size(13.dp),
+                modifier = Modifier.size(15.dp),
             )
         }
     }
+}
+
+private val SIDEBAR_DATE_FMT: ThreadLocal<SimpleDateFormat> = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat = SimpleDateFormat("MM-dd", Locale.getDefault())
 }
 
 private fun relativeTime(ts: Long): String {
@@ -744,7 +784,7 @@ private fun relativeTime(ts: Long): String {
         diff < 3_600_000L -> "${diff / 60_000L}分钟前"
         diff < 86_400_000L -> "${diff / 3_600_000L}小时前"
         diff < 172_800_000L -> "昨天"
-        else -> SimpleDateFormat("MM-dd", Locale.getDefault()).format(Date(ts))
+        else -> SIDEBAR_DATE_FMT.get()?.format(Date(ts)).orEmpty()
     }
 }
 
@@ -832,7 +872,7 @@ private fun RailContent(state: AppUiState, vm: AppViewModel) {
         data class RailDest(val label: String, val icon: ImageVector, val dest: Destination)
         val items = listOf(
             RailDest("会话", AppIcons.Chat, Destination.CHAT),
-            RailDest("扩展", AppIcons.Blocks, Destination.EXPERTS),
+            RailDest("扩展中心", AppIcons.Blocks, Destination.EXPERTS),
             RailDest("定时", AppIcons.Alarm, Destination.SCHEDULED),
             RailDest("资料", AppIcons.Book, Destination.LIBRARY),
             RailDest("助理", AppIcons.Robot, Destination.ASSISTANTS),

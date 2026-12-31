@@ -1,5 +1,6 @@
 package com.example.agentpad.data
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 enum class SkillCategory(val label: String) {
@@ -14,8 +15,16 @@ data class Skill(
     val category: SkillCategory,
     val desc: String,
     val prompt: String,
-    /** 由用户从本地 Markdown / 文本文件导入的技能。 */
+    /** 由用户从本地 Markdown / SKILL.md / zip 技能包导入的技能。 */
     val local: Boolean = false,
+    /** 触发词（SKILL.md frontmatter 的 triggers）。 */
+    val triggers: List<String> = emptyList(),
+    /** 技能包内附带的参考文件相对路径（不含 SKILL.md）。 */
+    val files: List<String> = emptyList(),
+    /** 技能包落盘目录名（相对 files/skills）；空表示纯内联提示词。 */
+    val skillDir: String = "",
+    /** 技能声明的自定义工具（tools: 内联 JSON 或 zip 内 tools.json），接入工具循环。 */
+    val tools: List<CustomToolSpec> = emptyList(),
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -25,6 +34,14 @@ data class Skill(
         put("desc", desc)
         put("prompt", prompt)
         put("local", local)
+        if (triggers.isNotEmpty()) put("triggers", JSONArray(triggers))
+        if (files.isNotEmpty()) put("files", JSONArray(files))
+        if (skillDir.isNotBlank()) put("skillDir", skillDir)
+        if (tools.isNotEmpty()) {
+            val t = JSONArray()
+            tools.forEach { t.put(it.toJson()) }
+            put("tools", t)
+        }
     }
 
     companion object {
@@ -32,6 +49,14 @@ data class Skill(
             val prompt = o.optString("prompt", "")
             val name = o.optString("name", "")
             if (prompt.isBlank() || name.isBlank()) return null
+            fun stringList(key: String): List<String> {
+                val arr = o.optJSONArray(key) ?: return emptyList()
+                return (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+            }
+            val tools = ArrayList<CustomToolSpec>()
+            o.optJSONArray("tools")?.let { arr ->
+                for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { CustomToolSpec.fromJson(it)?.let(tools::add) }
+            }
             return Skill(
                 id = o.optString("id", "local-${prompt.hashCode()}"),
                 name = name,
@@ -40,6 +65,10 @@ data class Skill(
                 desc = o.optString("desc", ""),
                 prompt = prompt,
                 local = true,
+                triggers = stringList("triggers"),
+                files = stringList("files"),
+                skillDir = o.optString("skillDir", ""),
+                tools = tools.distinctBy { it.name },
             )
         }
     }

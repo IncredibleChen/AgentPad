@@ -47,6 +47,16 @@ object AppIcons {
         }
     }
 
+    /** 右侧栏（侧边栏）图标：圆角面板 + 右侧分栏线。 */
+    val PanelRight: ImageVector by lazy {
+        icon("PanelRight") {
+            stroke {
+                rrect(3f, 4.5f, 18f, 15f, 3.2f)
+                M(14.8f, 5.2f); V(18.8f)
+            }
+        }
+    }
+
     val Folder: ImageVector by lazy {
         icon("Folder") {
             stroke {
@@ -146,6 +156,17 @@ object AppIcons {
                 C(17.9f, 18.5f, 17f, 17.6f, 15.1f, 17.3f)
                 C(17f, 17f, 17.9f, 16.1f, 18.2f, 14.2f)
                 Z()
+            }
+        }
+    }
+
+    /** 五角星：输入区「AI 增强提示词」按钮。 */
+    val Star: ImageVector by lazy {
+        icon("Star") {
+            stroke(1.8f) {
+                M(12f, 3.2f); L(14.7f, 9.1f); L(21.1f, 9.9f); L(16.4f, 14.3f)
+                L(17.7f, 20.6f); L(12f, 17.4f); L(6.3f, 20.6f); L(7.6f, 14.3f)
+                L(2.9f, 9.9f); L(9.3f, 9.1f); Z()
             }
         }
     }

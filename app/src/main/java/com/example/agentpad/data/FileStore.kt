@@ -41,6 +41,67 @@ class FileStore(private val context: Context) {
 
     fun hasFile(id: String): Boolean = binFile(id).exists()
 
+    /** 原件文件（附件二进制）；不存在返回 null。用于图片解码等只读预览。 */
+    fun rawFileOf(id: String): File? = binFile(id).takeIf { it.exists() }
+
+    /**
+     * 读取原件字节用于右侧栏预览：最多读 [maxBytes] 字节，超出部分不读并返回 truncated=true；
+     * 文件不存在或读取失败返回 null。
+     */
+    fun readRawForPreview(id: String, maxBytes: Int = PREVIEW_MAX_BYTES): Pair<ByteArray, Boolean>? {
+        val f = binFile(id)
+        if (!f.exists()) return null
+        return readRawFileForPreview(f, maxBytes)
+    }
+
+    /**
+     * 把原件复制到 cache/preview/<id前缀_安全文件名>，带真实扩展名，供 WebView / PdfRenderer /
+     * FileProvider 外部应用打开；原件不存在或复制失败返回 null。
+     */
+    fun copyToPreviewCache(ref: AttachmentRef): File? = copyFileToPreviewCache(binFile(ref.id), ref.id, ref.name)
+
+    /** 通用：读取任意文件的前 [maxBytes] 字节用于预览；超出时 truncated=true。 */
+    fun readRawFileForPreview(file: File, maxBytes: Int = PREVIEW_MAX_BYTES): Pair<ByteArray, Boolean>? {
+        if (!file.exists()) return null
+        return runCatching {
+            file.inputStream().use { ins ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(64 * 1024)
+                var total = 0
+                var truncated = false
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    val room = maxBytes - total
+                    if (room <= 0) {
+                        truncated = true
+                        break
+                    }
+                    val take = minOf(n, room)
+                    out.write(buf, 0, take)
+                    total += take
+                    if (take < n) {
+                        truncated = true
+                        break
+                    }
+                }
+                out.toByteArray() to truncated
+            }
+        }.getOrNull()
+    }
+
+    /** 通用：把带真实扩展名的源文件复制到预览缓存（供 FileProvider / PdfRenderer / WebView 使用）。 */
+    fun copyFileToPreviewCache(src: File, idPrefix: String, displayName: String): File? {
+        if (!src.exists()) return null
+        return runCatching {
+            val dir = File(context.cacheDir, "preview").apply { mkdirs() }
+            val safe = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('.').ifBlank { "file" }
+            val dst = File(dir, "${idPrefix.take(8)}_$safe")
+            if (!dst.exists() || dst.length() != src.length()) src.copyTo(dst, overwrite = true)
+            dst
+        }.getOrNull()
+    }
+
     fun delete(id: String) {
         runCatching { binFile(id).delete() }
         runCatching { textFile(id).delete() }
@@ -79,7 +140,10 @@ class FileStore(private val context: Context) {
         val ext = name.substringAfterLast('.', "").lowercase()
         val kind = kindOf(ext, mime)
         val extracted = when (kind) {
-            FileKind.TEXT -> Extract(decodeText(bytes), if (decodeText(bytes).isBlank()) "文件为空或无法按 UTF-8 解码" else "")
+            FileKind.HTML, FileKind.JSON, FileKind.MARKDOWN, FileKind.CODE, FileKind.TEXT -> {
+                val decoded = decodeText(bytes)
+                Extract(decoded, if (decoded.isBlank()) "文件为空或无法按 UTF-8 解码" else "")
+            }
             FileKind.DOCX -> extractDocx(bytes)
             FileKind.XLSX -> extractXlsx(bytes)
             FileKind.PPTX -> extractPptx(bytes)
@@ -124,15 +188,7 @@ class FileStore(private val context: Context) {
         )
     }
 
-    private fun kindOf(ext: String, mime: String): FileKind = when {
-        mime.startsWith("image/") || ext in IMAGE_EXTS -> FileKind.IMAGE
-        ext == "docx" -> FileKind.DOCX
-        ext == "xlsx" -> FileKind.XLSX
-        ext == "pptx" -> FileKind.PPTX
-        ext == "pdf" || mime == "application/pdf" -> FileKind.PDF
-        ext in TEXT_EXTS || mime.startsWith("text/") || mime.contains("json") || mime.contains("xml") || mime.contains("csv") -> FileKind.TEXT
-        else -> FileKind.OTHER
-    }
+    private fun kindOf(ext: String, mime: String): FileKind = classifyFileKindByExt(ext, mime)
 
     private fun unsupportedNote(ext: String): String = when (ext) {
         "doc", "xls", "ppt" -> "旧版 Office 二进制格式暂不支持，请另存为 .${ext}x 后再上传"
@@ -272,12 +328,5 @@ class FileStore(private val context: Context) {
         const val MAX_FILE_BYTES: Long = 20L * 1024 * 1024
         const val MAX_TEXT_CHARS: Int = 120_000
         private val NUM_ENTITY = Regex("&#(x?)([0-9a-fA-F]+);")
-        private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif")
-        private val TEXT_EXTS = setOf(
-            "txt", "md", "markdown", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml", "log", "ini", "conf",
-            "properties", "html", "htm", "css", "js", "jsx", "ts", "tsx", "kt", "kts", "java", "py", "go", "rs",
-            "c", "h", "cpp", "hpp", "cs", "php", "rb", "sh", "sql", "srt", "vtt", "toml", "gradle", "vue", "swift",
-            "dart", "lua",
-        )
     }
 }

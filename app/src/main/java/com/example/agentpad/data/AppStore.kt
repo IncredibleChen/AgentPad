@@ -100,6 +100,19 @@ class AppStore(context: Context) {
         prefs.edit().putString(KEY_CUSTOM_SKILLS, arr.toString()).apply()
     }
 
+    fun loadConnectors(): List<Connector> = runCatching {
+        val arr = JSONArray(prefs.getString(KEY_CONNECTORS, "[]") ?: "[]")
+        val out = mutableListOf<Connector>()
+        for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { o -> Connector.fromJson(o)?.let { out.add(it) } }
+        out
+    }.getOrDefault(emptyList())
+
+    fun saveConnectors(connectors: List<Connector>) {
+        val arr = JSONArray()
+        connectors.forEach { arr.put(it.toJson()) }
+        prefs.edit().putString(KEY_CONNECTORS, arr.toString()).apply()
+    }
+
     private companion object {
         const val KEY_PROFILES = "profiles_v1"
         const val KEY_CONVERSATIONS = "conversations_v1"
@@ -108,5 +121,6 @@ class AppStore(context: Context) {
         const val KEY_TASKS = "tasks_v1"
         const val KEY_PROJECTS = "projects_v1"
         const val KEY_CUSTOM_SKILLS = "custom_skills_v1"
+        const val KEY_CONNECTORS = "connectors_v1"
     }
 }

@@ -31,6 +31,32 @@ import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
+/**
+ * 读取模型响应中的文本字段（content / reasoning_content / arguments 等）。
+ * Android `org.json` 的 `optString` 在键存在但值为 JSON `null` 时会返回字面字符串 "null"，
+ * 而推理模型思考阶段的 SSE 帧常是 `{"content": null, "reasoning_content": "..."}`，
+ * 直接 optString 会把 "null" 逐帧拼进正文。这里统一把 JSON null / 缺失视为空串。
+ */
+fun JSONObject.textOrEmpty(name: String): String {
+    val v = opt(name) ?: return ""
+    if (v === JSONObject.NULL) return ""
+    return if (v is String) v else v.toString()
+}
+
+/**
+ * 修复旧版把 `content: null` 误拼成字面 "null" 的脏正文：仅当整段文本完全由 "null" 重复组成时视为空。
+ * 其他任何内容（包括正常以 "null" 开头的代码讲解）原样保留，避免误伤。
+ */
+fun repairNullInjectedContent(text: String): String {
+    if (text.isEmpty() || text.length % 4 != 0) return text
+    return if (text == "null".repeat(text.length / 4)) "" else text
+}
+
+/** 思考阶段耗尽本轮 max_tokens 被截断时的提示（正文尚未开始）。 */
+private fun reasoningTruncatedMessage(maxOut: Int, reasoningChars: Int): String =
+    "模型把本轮最大输出（max_tokens=$maxOut）全部用在了思考阶段（约 $reasoningChars 字）就被截断，正文还没开始生成。" +
+        "请到「模型设置」把该配置档的「最大输出」调大（如 8192 / 16384），或把思考等级调低/关闭后再试。"
+
 sealed interface StreamEvent {
     data class Delta(val text: String, val reasoning: String) : StreamEvent
     data class Failure(val message: String) : StreamEvent
@@ -344,7 +370,7 @@ class AiClient {
             JSONObject(out1.body).optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
         }.getOrNull() ?: return CapStatus.UNKNOWN
         val call = message1.optJSONArray("tool_calls")?.optJSONObject(0) ?: return CapStatus.UNKNOWN
-        val callId = call.optString("id", "call_0")
+        val callId = call.textOrEmpty("id").ifBlank { "call_0" }
         val toolResult = JSONObject().put("role", "tool").put("tool_call_id", callId).put("content", "{\"weather\":\"sunny\",\"temp\":21}")
         val payload2 = chatPayload(profile, JSONArray().put(firstUser).put(message1).put(toolResult), maxTokens = 16).apply {
             put("tools", weatherTools())
@@ -353,7 +379,7 @@ class AiClient {
         if (!out2.ok) return statusOf(out2)
         val hasFinal = runCatching {
             val msg = JSONObject(out2.body).optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
-            msg != null && (msg.optString("content", "").isNotBlank() || (msg.optJSONArray("tool_calls")?.length() ?: 0) > 0)
+            msg != null && (msg.textOrEmpty("content").isNotBlank() || (msg.optJSONArray("tool_calls")?.length() ?: 0) > 0)
         }.getOrDefault(false)
         return if (hasFinal) CapStatus.SUPPORTED else CapStatus.UNKNOWN
     }
@@ -379,7 +405,7 @@ class AiClient {
         val message = runCatching {
             JSONObject(out.body).optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
         }.getOrNull() ?: return CapStatus.UNKNOWN
-        val reasoning = message.optString("reasoning_content", "").ifEmpty { message.optString("reasoning", "") }
+        val reasoning = message.textOrEmpty("reasoning_content").ifEmpty { message.textOrEmpty("reasoning") }
         return if (reasoning.isNotBlank()) CapStatus.SUPPORTED else CapStatus.UNKNOWN
     }
 
@@ -424,6 +450,7 @@ class AiClient {
         systemPrompt: String,
         effort: Effort,
         resolve: (AttachmentRef) -> ResolvedAttachment? = { null },
+        autoCompactHistory: Boolean = true,
     ): Flow<StreamEvent> = callbackFlow {
         val base = base(profile)
         if (base.isBlank() || profile.apiKey.isBlank() || profile.model.isBlank()) {
@@ -440,7 +467,7 @@ class AiClient {
         val contextTokens = profile.contextInput.coerceAtLeast(1024)
         val maxOut = effectiveMaxOutput(profile.maxTokens, contextTokens)
         val budget = (contextTokens - estimateTokens(system) - maxOut - 64).coerceAtLeast(256)
-        val recent = trimHistory(history, budget)
+        val recent = prepareChatHistoryForBudget(history, budget, autoCompactHistory).messages
         val messages = JSONArray()
         if (system.isNotBlank()) {
             messages.put(JSONObject().put("role", "system").put("content", system))
@@ -490,8 +517,8 @@ class AiClient {
                             close()
                             return@callbackFlow
                         }
-                        val content = message.optString("content", "")
-                        val reasoning = message.optString("reasoning_content", "").ifEmpty { message.optString("reasoning", "") }
+                        val content = message.textOrEmpty("content")
+                        val reasoning = message.textOrEmpty("reasoning_content").ifEmpty { message.textOrEmpty("reasoning") }
                         if (content.isNotEmpty() || reasoning.isNotEmpty()) {
                             trySend(StreamEvent.Delta(content, reasoning))
                         }
@@ -505,6 +532,21 @@ class AiClient {
             return@callbackFlow
         }
 
+        val streamedText = StringBuilder()
+        val streamedReasoning = StringBuilder()
+        var streamFinishReason = ""
+        var streamClosed = false
+        fun completeStream() {
+            if (streamClosed) return
+            streamClosed = true
+            // 思考阶段吃光 max_tokens 被 length 截断、正文为 0：明确报错，而不是留下一条只有思考的空白回答
+            if (streamFinishReason == "length" && streamedText.isEmpty() && streamedReasoning.isNotEmpty()) {
+                trySend(StreamEvent.Failure(reasoningTruncatedMessage(maxOut, streamedReasoning.length)))
+            } else {
+                trySend(StreamEvent.Completed)
+            }
+            close()
+        }
         val listener = object : EventSourceListener() {
             override fun onOpen(eventSource: EventSource, response: Response) = Unit
 
@@ -512,22 +554,25 @@ class AiClient {
                 val chunk = data.trim()
                 if (chunk.isEmpty()) return
                 if (chunk == "[DONE]") {
-                    trySend(StreamEvent.Completed)
-                    close()
+                    completeStream()
                     return
                 }
                 try {
                     val obj = JSONObject(chunk)
                     obj.optJSONObject("error")?.let { err ->
-                        val message = err.optString("message", "").ifBlank { "服务端返回错误" }
+                        val message = err.textOrEmpty("message").ifBlank { "服务端返回错误" }
                         trySend(StreamEvent.Failure(message))
                     }
                     val choices = obj.optJSONArray("choices") ?: return
                     if (choices.length() == 0) return
-                    val delta = choices.optJSONObject(0)?.optJSONObject("delta") ?: return
-                    val text = delta.optString("content", "")
-                    val reasoning = delta.optString("reasoning_content", "").ifEmpty { delta.optString("reasoning", "") }
+                    val choice = choices.optJSONObject(0) ?: return
+                    choice.textOrEmpty("finish_reason").takeIf { it.isNotBlank() }?.let { streamFinishReason = it }
+                    val delta = choice.optJSONObject("delta") ?: return
+                    val text = delta.textOrEmpty("content")
+                    val reasoning = delta.textOrEmpty("reasoning_content").ifEmpty { delta.textOrEmpty("reasoning") }
                     if (text.isNotEmpty() || reasoning.isNotEmpty()) {
+                        streamedText.append(text)
+                        streamedReasoning.append(reasoning)
                         trySend(StreamEvent.Delta(text, reasoning))
                     }
                 } catch (_: Throwable) {
@@ -536,8 +581,7 @@ class AiClient {
             }
 
             override fun onClosed(eventSource: EventSource) {
-                trySend(StreamEvent.Completed)
-                close()
+                completeStream()
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
@@ -578,6 +622,7 @@ class AiClient {
         resolve: (AttachmentRef) -> ResolvedAttachment?,
         toolsJson: String,
         executeTool: suspend (name: String, arguments: String) -> String,
+        autoCompactHistory: Boolean = true,
     ): Flow<StreamEvent> = flow {
         val base = base(profile)
         if (base.isBlank() || profile.apiKey.isBlank() || profile.model.isBlank()) {
@@ -592,9 +637,10 @@ class AiClient {
         val contextTokens = profile.contextInput.coerceAtLeast(1024)
         val maxOut = effectiveMaxOutput(profile.maxTokens, contextTokens)
         val budget = (contextTokens - estimateTokens(system) - maxOut - 64).coerceAtLeast(256)
-        val recent = trimHistory(history, budget)
+        val recent = prepareChatHistoryForBudget(history, budget, autoCompactHistory).messages
         val messages = JSONArray()
-        if (system.isNotBlank()) messages.put(JSONObject().put("role", "system").put("content", system))
+        val systemMessage = if (system.isNotBlank()) JSONObject().put("role", "system").put("content", system) else null
+        if (systemMessage != null) messages.put(systemMessage)
         recent.forEach { m ->
             messages.put(JSONObject().put("role", m.role.wire).put("content", contentFor(m, profile, resolve)))
         }
@@ -603,6 +649,14 @@ class AiClient {
         while (true) {
             currentCoroutineContext().ensureActive()
             val useTools = round < MAX_TOOL_ROUNDS && tools.length() > 0
+            // 工具轮次用尽后不再下发 tools：必须明确告知模型停止调用、直接作答，
+            // 否则模型会把 <tool_call> 标记直接写进正文（最终漏成乱码文本）。
+            if (!useTools && round > 0 && tools.length() > 0) {
+                val hint = "\n\n【系统提示】工具调用次数已达上限，本轮不要再调用任何工具，也不要输出 <tool_call> 等函数调用标记；" +
+                    "请直接基于已经获得的资料和自身知识给出最终回答，资料不足时如实说明。"
+                if (systemMessage != null) systemMessage.put("content", system + hint)
+                else messages.put(JSONObject().put("role", "user").put("content", hint.trim()))
+            }
             val payload = JSONObject().apply {
                 put("model", profile.model.trim())
                 put("messages", messages)
@@ -625,7 +679,11 @@ class AiClient {
             ).build()
             val content = StringBuilder()
             val reasoning = StringBuilder()
+            var finishReason = ""
             val toolAcc = LinkedHashMap<Int, ToolCallAcc>()
+            // 正文里的内联工具调用标记（<tool_call>…</tool_call>）不进 UI：完整块扣下，只展示普通文本
+            val markupFilter = ToolCallMarkupFilter()
+            val visibleContent = StringBuilder()
             val client = if (profile.streaming) streamClient else streamClient.newBuilder()
                 .readTimeout(profile.timeoutSec.coerceIn(10, 300).toLong(), TimeUnit.SECONDS)
                 .build()
@@ -649,19 +707,23 @@ class AiClient {
                     }
                     if (!profile.streaming) {
                         val text = resp.body?.string().orEmpty()
-                        val message = runCatching {
-                            JSONObject(text).optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
+                        val choiceObj = runCatching {
+                            JSONObject(text).optJSONArray("choices")?.optJSONObject(0)
                         }.getOrNull()
+                        val message = choiceObj?.optJSONObject("message")
                         if (message == null) {
                             emit(StreamEvent.Failure("响应格式无法解析，请检查接口是否为 OpenAI 兼容协议"))
                             return@flow
                         }
-                        val c = message.optString("content", "")
-                        val r = message.optString("reasoning_content", "").ifEmpty { message.optString("reasoning", "") }
+                        finishReason = choiceObj?.textOrEmpty("finish_reason") ?: ""
+                        val c = message.textOrEmpty("content")
+                        val r = message.textOrEmpty("reasoning_content").ifEmpty { message.textOrEmpty("reasoning") }
                         if (c.isNotEmpty() || r.isNotEmpty()) {
                             content.append(c)
                             reasoning.append(r)
-                            emit(StreamEvent.Delta(c, r))
+                            val visible = markupFilter.feed(c)
+                            if (visible.isNotEmpty()) visibleContent.append(visible)
+                            emit(StreamEvent.Delta(visible, r))
                         }
                         message.optJSONArray("tool_calls")?.let { arr ->
                             for (i in 0 until arr.length()) {
@@ -670,8 +732,8 @@ class AiClient {
                                 val idx = tc.optInt("index", i)
                                 toolAcc[idx] = ToolCallAcc(
                                     id = tc.optString("id", ""),
-                                    name = fn?.optString("name", "").orEmpty(),
-                                    args = StringBuilder(fn?.optString("arguments", "").orEmpty()),
+                                    name = fn?.textOrEmpty("name").orEmpty(),
+                                    args = StringBuilder(fn?.textOrEmpty("arguments").orEmpty()),
                                 )
                             }
                         }
@@ -691,14 +753,23 @@ class AiClient {
                             try {
                                 val obj = JSONObject(data)
                                 obj.optJSONObject("error")?.let { err ->
-                                    throw IOException(err.optString("message", "").ifBlank { "服务端返回错误" })
+                                    throw IOException(err.textOrEmpty("message").ifBlank { "服务端返回错误" })
                                 }
-                                val delta = obj.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta") ?: continue
-                                val c = delta.optString("content", "")
-                                val r = delta.optString("reasoning_content", "").ifEmpty { delta.optString("reasoning", "") }
+                                val choice = obj.optJSONArray("choices")?.optJSONObject(0) ?: continue
+                                choice.textOrEmpty("finish_reason").takeIf { it.isNotBlank() }?.let { fr ->
+                                    finishReason = fr
+                                    android.util.Log.i("AiClient", "stream finish_reason=$fr usage=${obj.opt("usage") ?: ""}")
+                                }
+                                val delta = choice.optJSONObject("delta") ?: continue
+                                val c = delta.textOrEmpty("content")
+                                val r = delta.textOrEmpty("reasoning_content").ifEmpty { delta.textOrEmpty("reasoning") }
                                 if (c.isNotEmpty()) {
                                     content.append(c)
-                                    emit(StreamEvent.Delta(c, ""))
+                                    val visible = markupFilter.feed(c)
+                                    if (visible.isNotEmpty()) {
+                                        visibleContent.append(visible)
+                                        emit(StreamEvent.Delta(visible, ""))
+                                    }
                                 }
                                 if (r.isNotEmpty()) {
                                     reasoning.append(r)
@@ -709,12 +780,12 @@ class AiClient {
                                         val tc = arr.optJSONObject(i) ?: continue
                                         val idx = tc.optInt("index", i)
                                         val acc = toolAcc.getOrPut(idx) { ToolCallAcc("", "", StringBuilder()) }
-                                        tc.optString("id", "").takeIf { it.isNotBlank() }?.let { acc.id = it }
+                                        tc.textOrEmpty("id").takeIf { it.isNotBlank() }?.let { acc.id = it }
                                         tc.optJSONObject("function")?.let { fn ->
-                                            fn.optString("name", "").takeIf { it.isNotBlank() }?.let { n ->
+                                            fn.textOrEmpty("name").takeIf { it.isNotBlank() }?.let { n ->
                                                 if (acc.name.isEmpty()) acc.name = n
                                             }
-                                            fn.optString("arguments", "").let { acc.args.append(it) }
+                                            fn.textOrEmpty("arguments").let { acc.args.append(it) }
                                         }
                                     }
                                 }
@@ -733,8 +804,42 @@ class AiClient {
             } finally {
                 handle?.dispose()
             }
-            val calls = toolAcc.values.filter { it.name.isNotBlank() }
+            // 冲掉过滤器里残留的普通文本；未闭合的残缺工具标记直接丢弃，避免半截标签漏进正文
+            val tailVisible = markupFilter.finish()
+            if (tailVisible.isNotEmpty()) {
+                visibleContent.append(tailVisible)
+                emit(StreamEvent.Delta(tailVisible, ""))
+            }
+            var calls = toolAcc.values.filter { it.name.isNotBlank() }
+            val inlineBlocks = markupFilter.blocks
+            if (calls.isEmpty() && useTools && inlineBlocks.isNotEmpty()) {
+                // 服务端没把标记解析成结构化 tool_calls（部分 OpenAI 兼容端点 / 本地引擎会把标记直接写进正文）：
+                // 用本地解析器还原成工具调用继续执行，而不是把 <tool_call> 原文当成回答展示。
+                val inline = inlineBlocks.flatMap { LocalToolParser.parse(it) }
+                if (inline.isNotEmpty()) {
+                    calls = inline.mapIndexed { i, call ->
+                        ToolCallAcc("call_${round}_$i", call.name, StringBuilder(call.arguments))
+                    }
+                }
+            }
+            // 思考阶段吃光 max_tokens 被 length 截断、正文为 0：明确报错，提示调大最大输出或降低思考，避免静默返回空回答
+            if (finishReason == "length" && content.isEmpty() && reasoning.isNotEmpty() && (!useTools || calls.isEmpty())) {
+                emit(StreamEvent.Failure(reasoningTruncatedMessage(maxOut, reasoning.length)))
+                return@flow
+            }
             if (!useTools || calls.isEmpty()) {
+                if (inlineBlocks.isNotEmpty()) {
+                    // 标记块已被过滤器扣下、没有执行：给用户一句明确说明，避免正文突然断在半句
+                    val note = if (!useTools) {
+                        "已达到最大工具调用轮数（$MAX_TOOL_ROUNDS 轮），已忽略模型继续发起的工具调用"
+                    } else {
+                        "模型输出的工具调用无法解析，已忽略"
+                    }
+                    emit(StreamEvent.Delta("", "\n\n[$note]\n"))
+                    if (visibleContent.isEmpty()) {
+                        emit(StreamEvent.Delta("（$note；模型未给出最终回答，可重新发送问题或换更具体的问法重试。）", ""))
+                    }
+                }
                 emit(StreamEvent.Completed)
                 return@flow
             }
@@ -854,23 +959,6 @@ class AiClient {
         return parts
     }
 
-    /** 从最新消息向前保留历史，使估算 tokens 不超过预算；最新一条始终保留。 */
-    private fun trimHistory(history: List<ChatMessage>, budgetTokens: Int): List<ChatMessage> {
-        val kept = ArrayDeque<ChatMessage>()
-        var used = 0
-        for (m in history.asReversed()) {
-            if (m.role == Role.SYSTEM || (m.content.isBlank() && m.attachments.isEmpty())) continue
-            val attachCost = m.attachments.sumOf { a ->
-                if (a.kind == FileKind.IMAGE) 900 else (minOf(a.chars, FileStore.MAX_TEXT_CHARS) / 2 + 24)
-            }
-            val cost = estimateTokens(m.content) + attachCost + 8
-            if (kept.isNotEmpty() && used + cost > budgetTokens) break
-            kept.addFirst(m)
-            used += cost
-        }
-        return kept.toList()
-    }
-
     private fun wireEffort(effort: Effort): String = when (effort) {
         Effort.LOW -> "low"
         Effort.MEDIUM -> "medium"
@@ -889,7 +977,7 @@ class AiClient {
             val out = ArrayList<String>()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val id = o.optString("id", o.optString("name", ""))
+                val id = o.textOrEmpty("id").ifBlank { o.textOrEmpty("name") }
                 if (id.isNotBlank()) out.add(id)
             }
             out
@@ -902,8 +990,8 @@ class AiClient {
         if (body.isBlank()) return ""
         return try {
             val o = JSONObject(body)
-            val fromError = o.optJSONObject("error")?.optString("message", "").orEmpty()
-            if (fromError.isNotBlank()) fromError.take(200) else o.optString("message", "").take(200)
+            val fromError = o.optJSONObject("error")?.textOrEmpty("message").orEmpty()
+            if (fromError.isNotBlank()) fromError.take(200) else o.textOrEmpty("message").take(200)
         } catch (_: Throwable) {
             body.trim().take(160)
         }

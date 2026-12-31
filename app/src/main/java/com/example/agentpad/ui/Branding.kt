@@ -169,5 +169,9 @@ fun fileKindIcon(kind: FileKind): ImageVector = when (kind) {
     FileKind.IMAGE -> AppIcons.ImageIcon
     FileKind.XLSX -> AppIcons.Table
     FileKind.PPTX -> AppIcons.Layers
-    else -> AppIcons.FileText
+    FileKind.HTML, FileKind.JSON, FileKind.CODE -> AppIcons.Code
+    FileKind.MARKDOWN, FileKind.TEXT -> AppIcons.FileText
+    FileKind.PDF -> AppIcons.FileText
+    FileKind.DOCX -> AppIcons.FileText
+    FileKind.OTHER -> AppIcons.FileText
 }

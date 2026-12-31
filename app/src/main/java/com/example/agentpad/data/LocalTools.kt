@@ -94,7 +94,7 @@ object LocalTools {
             tools.put(
                 toolSpec(
                     name = WEB_SEARCH,
-                    description = "联网搜索实时资料；需要最新信息或不确定时调用。",
+                    description = "联网搜索实时资料；需要最新信息或不确定时调用。query 用 1~3 个简短具体的关键词（机构名 / 政策名 / 产品型号 / 主题词），不要整句提问，例如「上海人工智能」「人工智能 发展现状」。",
                     properties = JSONObject()
                         .put(
                             "query",
@@ -163,17 +163,16 @@ object LocalTools {
     }
 
     private suspend fun searchWeb(args: JSONObject, settings: AppSettings): String {
-        val query = args.optString("query", "").trim()
+        // 模型给的检索词原样使用（仅压缩空白、限长）：360 等引擎对自然短句友好，静态剥离反而可能破坏模型想好的关键词
+        val query = args.optString("query", "").replace(Regex("\\s+"), " ").trim().take(80)
         if (query.isBlank()) return "搜索失败：缺少 query 参数"
-        val key = settings.activeSearchKey()
-        if (key.isBlank()) {
-            return "联网搜索不可用：尚未在「设置 → 联网搜索」中填写 ${settings.searchProvider.label} 的 API Key。"
+        if (!settings.searchReady()) {
+            return "联网搜索不可用：尚未在「设置 → 联网搜索」中填写 ${settings.missingSearchKeyLabels().joinToString("、")} 的 API Key。"
         }
         val count = args.optInt("count", settings.searchCount).coerceIn(1, 8)
         val res = runCatching {
-            WebSearchClient().search(
-                provider = settings.searchProvider,
-                apiKey = key,
+            WebSearchClient().searchAll(
+                engines = settings.searchEnginesForRequest(),
                 query = query,
                 count = count,
                 extract = false,
@@ -444,6 +443,18 @@ object LocalToolParser {
 
     /** 原始输出中是否包含工具调用起始标记（用于隐藏未解析成功的工具标记，避免原文漏到正文）。 */
     fun hasMarker(raw: String): Boolean = raw.contains(MARKER_QWEN) || raw.contains(MARKER_GEMMA)
+
+    /**
+     * 输出里出现了工具调用起始标记但缺少对应闭合标记：通常是被 maxTokens 截断（未完整输出），
+     * 与「已闭合但格式不合法」区分开，用于决定重试策略与提示文案。
+     */
+    fun hasUnclosedCall(raw: String): Boolean {
+        val q = raw.indexOf(MARKER_QWEN)
+        if (q >= 0 && raw.indexOf(QWEN_END, q + MARKER_QWEN.length) < 0) return true
+        val g = raw.indexOf(MARKER_GEMMA)
+        if (g >= 0 && raw.indexOf(GEMMA_CLOSE, g + MARKER_GEMMA.length) < 0) return true
+        return false
+    }
 
     private fun parseQwen(raw: String, out: MutableList<LocalToolCall>) {
         var from = 0
@@ -723,5 +734,103 @@ object LocalToolParser {
             return null
         }
         return null
+    }
+}
+
+/**
+ * 流式过滤模型正文中的「内联工具调用标记」。
+ *
+ * 正常工具调用走 OpenAI `tool_calls` 字段；但部分 OpenAI 兼容端点 / 本地引擎在解析失败、或末轮不再下发
+ * tools 时，模型会把 Qwen 的 `<tool_call>…</tool_call>`、Gemma 的 `<|tool_call>…<tool_call|>` 直接写进正文。
+ * 若原样流式显示，就会把 `<tool_call><function=web_search>…` 这段标记漏给用户。
+ *
+ * 本过滤器：只放行普通文本；把完整标记块扣进 [blocks]（供上层解析成工具调用或丢弃）；
+ * 标记被拆到多个 delta（如 "<tool" + "_call>"）也能正确拼回；流结束时未闭合的残缺标记直接丢弃，不漏出半截标签。
+ */
+internal class ToolCallMarkupFilter {
+    private data class Marker(val open: String, val close: String)
+
+    private val markers = listOf(
+        Marker(LocalToolParser.MARKER_QWEN, "</tool_call>"),
+        Marker(LocalToolParser.MARKER_GEMMA, "<tool_call|>"),
+    )
+    private val pending = StringBuilder()
+
+    /** 被扣下的完整工具调用标记块（原文，含起止标记）。 */
+    val blocks = ArrayList<String>()
+
+    /** 流结束时是否丢弃了未闭合的残缺标记。 */
+    var droppedIncomplete: Boolean = false
+        private set
+
+    /** 喂入一段正文 delta，返回可以立即展示的普通文本。 */
+    fun feed(chunk: String): String {
+        if (chunk.isEmpty()) return ""
+        pending.append(chunk)
+        val out = StringBuilder()
+        while (pending.isNotEmpty()) {
+            val text = pending.toString()
+            var startIdx = -1
+            var marker: Marker? = null
+            for (m in markers) {
+                val i = text.indexOf(m.open)
+                if (i >= 0 && (startIdx == -1 || i < startIdx)) {
+                    startIdx = i
+                    marker = m
+                }
+            }
+            if (startIdx < 0) {
+                // 没有完整起始标记：只扣住结尾可能是「半个标记」的部分，其余立即放行
+                val hold = partialPrefixSuffixLen(text)
+                val safeLen = text.length - hold
+                if (safeLen > 0) {
+                    out.append(text, 0, safeLen)
+                    pending.delete(0, safeLen)
+                }
+                break
+            }
+            if (startIdx > 0) {
+                out.append(text, 0, startIdx)
+                pending.delete(0, startIdx)
+                continue
+            }
+            // pending 以完整起始标记开头：等闭合标记，未闭合前一直扣着
+            val m = marker!!
+            val closeIdx = text.indexOf(m.close, m.open.length)
+            if (closeIdx < 0) break
+            val end = closeIdx + m.close.length
+            blocks.add(text.substring(0, end))
+            pending.delete(0, end)
+        }
+        return out.toString()
+    }
+
+    /** 流结束：返回残留的可展示文本；未闭合的残缺标记会被丢弃并记录 [droppedIncomplete]。 */
+    fun finish(): String {
+        if (pending.isEmpty()) return ""
+        val text = pending.toString()
+        pending.setLength(0)
+        val startsLikeMarker = markers.any { text.startsWith(it.open) } ||
+            (text.length >= 4 && markers.any { it.open.startsWith(text) })
+        if (startsLikeMarker) {
+            droppedIncomplete = true
+            return ""
+        }
+        return text
+    }
+
+    /** 文本结尾可能是「尚未收全的起始标记前缀」（如 "<tool" / "<|tool_"）的长度；没有则返回 0。 */
+    private fun partialPrefixSuffixLen(text: String): Int {
+        var hold = 0
+        for (m in markers) {
+            val max = minOf(m.open.length - 1, text.length)
+            for (k in max downTo 1) {
+                if (text.endsWith(m.open.substring(0, k))) {
+                    if (k > hold) hold = k
+                    break
+                }
+            }
+        }
+        return hold
     }
 }

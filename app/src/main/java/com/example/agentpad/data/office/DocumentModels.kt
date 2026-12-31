@@ -38,6 +38,8 @@ data class DocumentEntity(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "未命名文档",
     val kind: FileKind = FileKind.DOCX,
+    /** 工作副本 / 导出使用的真实扩展名（不含点，如 docx / html / json / png）；旧数据为空时按 Office 类型推断。 */
+    val ext: String = "",
     val mime: String = "",
     val uri: String? = null,
     val localPath: String = "",
@@ -54,6 +56,7 @@ data class DocumentEntity(
         put("id", id)
         put("name", name)
         put("kind", kind.name)
+        if (ext.isNotBlank()) put("ext", ext)
         put("mime", mime)
         if (!uri.isNullOrBlank()) put("uri", uri)
         put("localPath", localPath)
@@ -71,6 +74,7 @@ data class DocumentEntity(
             id = o.optString("id", UUID.randomUUID().toString()),
             name = o.optString("name", "未命名文档"),
             kind = FileKind.entries.firstOrNull { it.name == o.optString("kind", "") } ?: FileKind.DOCX,
+            ext = o.optString("ext", ""),
             mime = o.optString("mime", ""),
             uri = o.optString("uri", "").takeIf { it.isNotBlank() },
             localPath = o.optString("localPath", ""),

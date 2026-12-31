@@ -50,7 +50,6 @@ import com.example.agentpad.data.CapStatus
 import com.example.agentpad.data.Capability
 import com.example.agentpad.data.Effort
 import com.example.agentpad.data.ProviderProfile
-import com.example.agentpad.data.isBusy
 import java.util.Locale
 
 private data class ProviderPreset(
@@ -78,8 +77,7 @@ fun ApiScreen(state: AppUiState, vm: AppViewModel, widthClass: WidthClass, onOpe
     val tab = state.modelTab.coerceIn(0, 1)
     val draft = state.editingProfile?.takeIf { !it.isLocal }
     val apiCount = state.profiles.count { !it.isLocal }
-    val localCount = state.localModels.size
-    val deployPhase = state.localDeploy.phase
+    val localCount = state.profiles.count { it.isLocal } + state.mobiInfer.downloaded.count { id -> state.profiles.none { it.localModelId == id } }
     Column(Modifier.fillMaxSize().background(cs.background)) {
         Row(
             Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp),
@@ -91,7 +89,7 @@ fun ApiScreen(state: AppUiState, vm: AppViewModel, widthClass: WidthClass, onOpe
             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                 Text("模型设置", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
                 Text(
-                    "API 调用：OpenAI 兼容接口 · SSE 流式 ｜ 本地模型：GenieX 端侧推理 · 一键部署 / 卸载",
+                    "API 调用：OpenAI 兼容接口 · SSE 流式 ｜ 本地模型：MobiInfer 端侧 MoE（NPU）· 应用内下载 / 加载",
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.onSurfaceVariant,
                     maxLines = 1,
@@ -118,7 +116,6 @@ fun ApiScreen(state: AppUiState, vm: AppViewModel, widthClass: WidthClass, onOpe
             PillChip(
                 text = buildString {
                     append("本地模型 · $localCount")
-                    if (deployPhase.isBusy()) append(" · ${deployPhase.label}")
                 },
                 selected = tab == 1,
                 onClick = { vm.setModelTab(1) },
@@ -132,7 +129,7 @@ fun ApiScreen(state: AppUiState, vm: AppViewModel, widthClass: WidthClass, onOpe
                 )
             } else if (localCount > 0) {
                 Text(
-                    "模型占用 ${com.example.agentpad.data.formatStorage(state.localStorageBytes)}",
+                    "模型占用 ${com.example.agentpad.data.formatStorage(state.mobiInfer.downloaded.sumOf { id -> state.mobiInfer.catalog.firstOrNull { it.id == id }?.sizeBytes ?: 0L })}",
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.onSurfaceVariant,
                 )
@@ -199,7 +196,7 @@ private fun ProfileList(
     val cs = MaterialTheme.colorScheme
     val apiProfiles = state.profiles.filter { !it.isLocal }
     val localProfileCount = state.profiles.count { it.isLocal }
-    val localDeployed = state.localModels.size
+    val localDeployed = state.mobiInfer.downloaded.size
     Column(modifier.background(cs.surface)) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
@@ -230,7 +227,7 @@ private fun ProfileList(
                 Icon(AppIcons.Chip, contentDescription = null, tint = cs.onSecondaryContainer, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    "已部署 $localDeployed 个本地模型 · 在「本地模型」分区管理、导入 GGUF 或卸载",
+                    "已下载 $localDeployed 个本地模型 · 本地配置档 $localProfileCount 个 · 在「本地模型」分区管理 / 加载 / 卸载",
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.onSecondaryContainer,
                     modifier = Modifier.weight(1f),
@@ -256,7 +253,7 @@ private fun ProfileList(
                 )
                 Spacer(Modifier.height(16.dp))
                 PillButton("新增配置", primary = true, icon = AppIcons.Plus, onClick = { if (onAdd != null) onAdd() else vm.startNewProfile() })
-                if (onOpenLocal != null && state.localDevice?.supported != false) {
+                if (onOpenLocal != null) {
                     Spacer(Modifier.height(8.dp))
                     PillButton("部署本地模型", primary = false, icon = AppIcons.Chip, onClick = onOpenLocal)
                 }

@@ -29,4 +29,18 @@ object NetworkGuard {
         }
         return null
     }
+
+    /**
+     * 自定义 HTTP 工具 / 连接器目标地址校验：复用 [validateBaseUrl]（仅 https，明文 http 只允许回环），
+     * 并拒绝链路本地、未指定地址与云元数据端点，降低模型诱导工具访问内网元数据服务的风险。
+     */
+    fun validateToolUrl(raw: String, label: String = "工具地址"): String? {
+        validateBaseUrl(raw, label)?.let { return it }
+        val host = runCatching { URI(raw.trim()).host }.getOrNull()?.trim()?.trimEnd('.')?.lowercase().orEmpty()
+        val blocked = host.isEmpty() || host == "0.0.0.0" || host == "::" || host == "[::]" ||
+            host.startsWith("169.254.") || host.startsWith("fe80:") || host.startsWith("[fe80:") ||
+            host == "100.100.100.200" || host == "metadata.google.internal" || host.endsWith(".metadata.google.internal")
+        if (blocked) return "$label 不允许访问链路本地或云元数据地址"
+        return null
+    }
 }

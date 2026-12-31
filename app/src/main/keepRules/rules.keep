@@ -10,3 +10,7 @@
 #-keepclassmembers class fqcn.of.javascript.interface.for.webview {
 #   public *;
 #}
+
+# MobiInfer JNI 表面：类名 / 包名必须保持 com.mobiinfer.demo.LlamaEngine，原生库按该名字导出符号；
+# onPrefillProgressFromNative 由原生线程回调，R8 看不到调用点，必须整类保留（含回调方法与属性访问器）。
+-keep class com.mobiinfer.demo.LlamaEngine { *; }

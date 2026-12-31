@@ -119,3 +119,32 @@ fun buildToolConfirmation(
         )
     }
 }
+
+/** 技能 / 连接器声明的外部 HTTP 工具：执行前完整展示渲染后的请求地址与参数，避免外发超出用户预期。 */
+fun buildExternalToolConfirmation(
+    id: String,
+    name: String,
+    arguments: String,
+    targetUrl: String,
+    connectorName: String,
+): PendingToolConfirmation {
+    val args = LocalTools.parseToolArgs(arguments)
+    val prettyArgs = if (args != null) args.toString(2) else arguments
+    val target = buildString {
+        append("工具：").append(name)
+        if (connectorName.isNotBlank()) append("（连接器：").append(connectorName).append("）")
+    }
+    return PendingToolConfirmation(
+        id = id,
+        toolName = name,
+        toolLabel = name,
+        title = "确认调用外部工具",
+        target = target,
+        keyDetails = buildString {
+            append("请求地址（模板渲染后）：").append(targetUrl.ifBlank { "（未配置）" }).append('\n')
+            append("参数（完整）：\n").append(prettyArgs)
+        },
+        fullArguments = prettyArgs,
+        warning = "该操作会向外部服务发起 HTTP 请求；仅应调用你信任、且由你本人配置的工具。",
+    )
+}

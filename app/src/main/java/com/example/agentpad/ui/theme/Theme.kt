@@ -1,5 +1,7 @@
 package com.example.agentpad.ui.theme
 
+import android.app.Activity
+
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -11,12 +13,16 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import com.example.agentpad.data.ThemeMode
 
 private val DarkColors = darkColorScheme(
@@ -97,9 +103,9 @@ private val GlassDarkColors = darkColorScheme(
     onSecondaryContainer = Color(0xFFC4FFF4),
     background = Color.Transparent,
     onBackground = Color(0xFFF2F6FA),
-    surface = Color(0xCC121922),
+    surface = Color(0x8F121922),
     onSurface = Color(0xFFF3F7FB),
-    surfaceVariant = Color(0x99202A36),
+    surfaceVariant = Color(0x661E2A38),
     onSurfaceVariant = Color(0xFFB7C5D3),
     outline = Color(0x52FFFFFF),
     outlineVariant = Color(0x26FFFFFF),
@@ -121,9 +127,9 @@ private val GlassLightColors = lightColorScheme(
     onSecondaryContainer = Color(0xFF064A3F),
     background = Color.Transparent,
     onBackground = Color(0xFF101820),
-    surface = Color(0xD9FFFFFF),
+    surface = Color(0xB8FFFFFF),
     onSurface = Color(0xFF101820),
-    surfaceVariant = Color(0x99FFFFFF),
+    surfaceVariant = Color(0x85FFFFFF),
     onSurfaceVariant = Color(0xFF425466),
     outline = Color(0x33102030),
     outlineVariant = Color(0x1F102030),
@@ -133,10 +139,35 @@ private val GlassLightColors = lightColorScheme(
     onErrorContainer = Color(0xFF5A140E),
 )
 
+/** 主题色预设（用户可在「设置 → 外观 → 主题色」中选择；也可从色板里自定义任意颜色）。 */
+data class ThemeAccentPreset(val id: String, val label: String, val color: Color)
+
+val THEME_ACCENT_PRESETS: List<ThemeAccentPreset> = listOf(
+    ThemeAccentPreset("AURORA", "极光青", Color(0xFF14B8A6)),
+    ThemeAccentPreset("OCEAN", "深海蓝", Color(0xFF3B82F6)),
+    ThemeAccentPreset("VIOLET", "星河紫", Color(0xFF8B5CF6)),
+    ThemeAccentPreset("ROSE", "暮光粉", Color(0xFFEC4899)),
+    ThemeAccentPreset("AMBER", "琥珀橙", Color(0xFFF59E0B)),
+    ThemeAccentPreset("LIME", "青柠绿", Color(0xFF84CC16)),
+    ThemeAccentPreset("GRAPHITE", "石墨灰", Color(0xFF94A3B8)),
+)
+
+/** 自定义主题色可选色板。 */
+val THEME_ACCENT_SWATCHES: List<Color> = listOf(
+    Color(0xFFEF4444), Color(0xFFF97316), Color(0xFFF59E0B), Color(0xFFEAB308),
+    Color(0xFF84CC16), Color(0xFF22C55E), Color(0xFF14B8A6), Color(0xFF06B6D4),
+    Color(0xFF3B82F6), Color(0xFF6366F1), Color(0xFF8B5CF6), Color(0xFFEC4899),
+)
+
+fun resolveThemeAccent(id: String, customArgb: Long): Color =
+    if (customArgb != 0L) Color(customArgb.toInt())
+    else THEME_ACCENT_PRESETS.firstOrNull { it.id == id }?.color ?: THEME_ACCENT_PRESETS.first().color
+
 @Composable
 fun AgentPadTheme(
     mode: ThemeMode,
     liquidGlass: Boolean = false,
+    accent: Color? = null,
     content: @Composable () -> Unit,
 ) {
     val dark = when (mode) {
@@ -144,11 +175,29 @@ fun AgentPadTheme(
         ThemeMode.LIGHT -> false
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
     }
-    val scheme = when {
+    val baseScheme = when {
         liquidGlass && dark -> GlassDarkColors
         liquidGlass -> GlassLightColors
         dark -> DarkColors
         else -> LightColors
+    }
+    // 用户主题色：统一派生 secondary / secondaryContainer / onSecondaryContainer，未指定时保持原青绿色
+    val scheme = if (accent == null) baseScheme else baseScheme.copy(
+        secondary = if (dark) lerp(accent, Color.White, 0.35f) else lerp(accent, Color.Black, 0.15f),
+        onSecondary = if (dark) lerp(accent, Color.Black, 0.70f) else Color.White,
+        secondaryContainer = accent.copy(alpha = if (dark) 0.30f else 0.20f),
+        onSecondaryContainer = if (dark) lerp(accent, Color.White, 0.72f) else lerp(accent, Color.Black, 0.45f),
+    )
+    // 系统状态栏 / 导航栏图标与文字：深色主题用白色（浅色图标），浅色主题用深色，保证始终清晰可见
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = !dark
+                isAppearanceLightNavigationBars = !dark
+            }
+        }
     }
     CompositionLocalProvider(LocalGlass provides GlassInfo(enabled = liquidGlass, dark = dark)) {
         MaterialTheme(
@@ -158,7 +207,7 @@ fun AgentPadTheme(
         ) {
             Box(Modifier.fillMaxSize()) {
                 if (liquidGlass) {
-                    LiquidBackground(dark = dark, modifier = Modifier.matchParentSize())
+                    LiquidBackground(dark = dark, accent = accent, modifier = Modifier.matchParentSize())
                 }
                 content()
             }

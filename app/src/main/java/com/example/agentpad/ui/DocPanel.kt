@@ -85,13 +85,22 @@ fun DocumentPanelContent(
     onClose: (() -> Unit)? = null,
 ) {
     val doc = state.doc
+    val activePreview = state.filePreview.active
     val cs = MaterialTheme.colorScheme
+    // 侧栏只展示当前会话自己的文档：其他会话打开/创建的文档不会出现在本对话的空状态列表里
+    val convDocIds = state.conversations.firstOrNull { it.id == state.currentConversationId }?.sidebarDocIds.orEmpty().toSet()
+    val convDocs = doc.docs.filter { it.id in convDocIds }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) vm.addPickedFiles(uris)
     }
     Column(modifier.fillMaxHeight().background(cs.surface).padding(horizontal = 10.dp, vertical = 8.dp)) {
-        DocTabStrip(doc, vm, onPick = { picker.launch(arrayOf("*/*")) })
+        DocTabStrip(state, vm, onPick = { picker.launch(arrayOf("*/*")) })
         Spacer(Modifier.height(6.dp))
+        // 文件预览标签在前台：按类型渲染预览（HTML / JSON / Markdown / 文本代码 / 图片 / PDF）
+        if (activePreview != null) {
+            FilePreviewPane(vm, activePreview, modifier = Modifier.weight(1f).fillMaxWidth(), onClose = onClose)
+            return@Column
+        }
         if (doc.activeId == null) {
             if (doc.error.isNotBlank()) {
                 DocNotice(text = doc.error, tint = cs.error, background = cs.errorContainer.copy(alpha = 0.35f), onClose = { vm.clearDocError() })
@@ -100,7 +109,7 @@ fun DocumentPanelContent(
                 LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 6.dp))
                 Text(doc.statusMessage, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
             }
-            DocEmptyState(doc, vm, onPick = { picker.launch(arrayOf("*/*")) }, modifier = Modifier.weight(1f).fillMaxWidth())
+            DocEmptyState(doc, convDocs, vm, onPick = { picker.launch(arrayOf("*/*")) }, modifier = Modifier.weight(1f).fillMaxWidth())
             return@Column
         }
         DocHeader(doc, vm, onClose = onClose)
@@ -124,21 +133,42 @@ fun DocumentPanelContent(
                     FileKind.DOCX -> DocxEditor(docId, preview, vm, enabled)
                     FileKind.XLSX -> XlsxEditor(docId, preview, vm, enabled)
                     FileKind.PPTX -> PptxEditor(docId, preview, vm, enabled)
-                    else -> Text("此文档类型暂不支持编辑", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    else -> {
+                        // HTML / JSON / Markdown / 文本代码 / 图片 / PDF 等新建文件：复用文件预览渲染器
+                        val entity = doc.activeDoc
+                        if (entity != null) {
+                            DocumentFilePreviewPane(vm, entity, modifier = Modifier.fillMaxSize())
+                        } else {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text("此文档类型暂不支持编辑", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-/** 顶部文档标签栏：同时打开多份文档，可切换 / 关闭标签或继续添加。 */
+/**
+ * 顶部标签栏：统一展示「Office 文档标签」与「文件预览标签」，可切换 / 关闭标签或继续添加文件。
+ * 文档标签与预览标签在同一行内按打开顺序排列，切换只改变前台内容区，互不干扰。
+ */
 @Composable
-private fun DocTabStrip(doc: DocumentUiState, vm: AppViewModel, onPick: () -> Unit) {
+private fun DocTabStrip(state: AppUiState, vm: AppViewModel, onPick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
+    val doc = state.doc
     val tabs = doc.openDocs
+    val previewTabs = state.filePreview.tabs
+    val activePreview = state.filePreview.active
     val listState = rememberLazyListState()
-    LaunchedEffect(doc.activeId, tabs.size) {
-        val idx = tabs.indexOfFirst { it.id == doc.activeId }
+    LaunchedEffect(doc.activeId, activePreview?.id, tabs.size, previewTabs.size) {
+        val idx = if (activePreview != null) {
+            val p = previewTabs.indexOfFirst { it.id == activePreview.id }
+            if (p >= 0) tabs.size + p else -1
+        } else {
+            tabs.indexOfFirst { it.id == doc.activeId }
+        }
         if (idx >= 0) runCatching { listState.animateScrollToItem(idx) }
     }
     Row(
@@ -149,9 +179,9 @@ private fun DocTabStrip(doc: DocumentUiState, vm: AppViewModel, onPick: () -> Un
             .padding(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (tabs.isEmpty()) {
+        if (tabs.isEmpty() && previewTabs.isEmpty()) {
             Text(
-                "未打开文档",
+                "未打开文档或文件",
                 style = MaterialTheme.typography.labelSmall,
                 color = cs.onSurfaceVariant.copy(alpha = 0.75f),
                 modifier = Modifier.weight(1f).padding(horizontal = 6.dp, vertical = 6.dp),
@@ -163,42 +193,27 @@ private fun DocTabStrip(doc: DocumentUiState, vm: AppViewModel, onPick: () -> Un
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                items(tabs, key = { it.id }) { d ->
-                    val selected = d.id == doc.activeId
-                    val tabShape = RoundedCornerShape(7.dp)
-                    Row(
-                        Modifier
-                            .height(30.dp)
-                            .clip(tabShape)
-                            .background(if (selected) cs.surface else Color.Transparent)
-                            .border(1.dp, if (selected) cs.secondary.copy(alpha = 0.4f) else Color.Transparent, tabShape)
-                            .clickable { if (!selected) vm.selectDocTab(d.id) }
-                            .padding(start = 7.dp, end = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            kindIcon(d.kind),
-                            contentDescription = null,
-                            tint = if (selected) cs.secondary else cs.onSurfaceVariant,
-                            modifier = Modifier.size(13.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            d.name,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (selected) cs.onSurface else cs.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 104.dp),
-                        )
-                        Spacer(Modifier.width(1.dp))
-                        Box(
-                            Modifier.size(20.dp).clip(RoundedCornerShape(50)).clickable { vm.closeDocTab(d.id) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(AppIcons.Close, contentDescription = "关闭 ${d.name}", tint = cs.onSurfaceVariant, modifier = Modifier.size(11.dp))
-                        }
-                    }
+                items(tabs, key = { "doc:${it.id}" }) { d ->
+                    val selected = activePreview == null && d.id == doc.activeId
+                    SidebarTabItem(
+                        icon = kindIcon(d.kind),
+                        name = d.name,
+                        selected = selected,
+                        onSelect = { if (!selected) vm.selectDocTab(d.id) },
+                        onClose = { vm.closeDocTab(d.id) },
+                        closeDescription = "关闭 ${d.name}",
+                    )
+                }
+                items(previewTabs, key = { "preview:${it.id}" }) { f ->
+                    val selected = activePreview?.id == f.id
+                    SidebarTabItem(
+                        icon = fileKindIcon(f.kind),
+                        name = f.name,
+                        selected = selected,
+                        onSelect = { if (!selected) vm.selectFilePreviewTab(f.id) },
+                        onClose = { vm.closeFilePreviewTab(f.id) },
+                        closeDescription = "关闭预览 ${f.name}",
+                    )
                 }
             }
         }
@@ -211,7 +226,54 @@ private fun DocTabStrip(doc: DocumentUiState, vm: AppViewModel, onPick: () -> Un
                 .clickable(onClick = onPick),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(AppIcons.Plus, contentDescription = "添加文档", tint = cs.onSurfaceVariant, modifier = Modifier.size(15.dp))
+            Icon(AppIcons.Plus, contentDescription = "添加文档或文件", tint = cs.onSurfaceVariant, modifier = Modifier.size(15.dp))
+        }
+    }
+}
+
+/** 标签栏里的单个标签（文档与预览共用同一视觉样式，选中态高亮 + 关闭按钮）。 */
+@Composable
+private fun SidebarTabItem(
+    icon: ImageVector,
+    name: String,
+    selected: Boolean,
+    onSelect: () -> Unit,
+    onClose: () -> Unit,
+    closeDescription: String,
+) {
+    val cs = MaterialTheme.colorScheme
+    val tabShape = RoundedCornerShape(7.dp)
+    Row(
+        Modifier
+            .height(30.dp)
+            .clip(tabShape)
+            .background(if (selected) cs.surface else Color.Transparent)
+            .border(1.dp, if (selected) cs.secondary.copy(alpha = 0.4f) else Color.Transparent, tabShape)
+            .clickable(onClick = onSelect)
+            .padding(start = 7.dp, end = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            icon,
+            contentDescription = null,
+            tint = if (selected) cs.secondary else cs.onSurfaceVariant,
+            modifier = Modifier.size(13.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            name,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (selected) cs.onSurface else cs.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 104.dp),
+        )
+        Spacer(Modifier.width(1.dp))
+        Box(
+            Modifier.size(20.dp).clip(RoundedCornerShape(50)).clickable(onClick = onClose),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(AppIcons.Close, contentDescription = closeDescription, tint = cs.onSurfaceVariant, modifier = Modifier.size(11.dp))
         }
     }
 }
@@ -847,21 +909,21 @@ private fun PptxSlideEditorCard(docId: String, slide: DocSlide, vm: AppViewModel
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun DocEmptyState(doc: DocumentUiState, vm: AppViewModel, onPick: () -> Unit, modifier: Modifier = Modifier) {
+private fun DocEmptyState(doc: DocumentUiState, convDocs: List<com.example.agentpad.data.office.DocumentEntity>, vm: AppViewModel, onPick: () -> Unit, modifier: Modifier = Modifier) {
     val cs = MaterialTheme.colorScheme
     Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Spacer(Modifier.height(6.dp))
         Text("文档编辑", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
         Text(
-            "在输入框「+ → 上传文件」或下方选择已有文件（Word / Excel / PPT 自动识别并打开，其他文件作为附件）。也可以直接在对话里让 AI 创建，例如「帮我生成一份年终汇报 Word」「做一张巡检记录 Excel」「做一个 5 页的安全培训 PPT」。",
+            "在输入框「+ → 上传文件」或下方选择已有文件：Word / Excel / PPT 自动识别为可编辑文档；HTML / JSON / Markdown / 文本代码 / 图片 / PDF 作为附件导入并自动在右侧栏标签页预览，其他文件按普通附件处理。也可以直接在对话里让 AI 创建，例如「帮我生成一份年终汇报 Word」「做一张巡检记录 Excel」「做一个 5 页的安全培训 PPT」。",
             style = MaterialTheme.typography.bodySmall,
             color = cs.onSurfaceVariant,
         )
-        DocButton("选择文件（自动识别 Word / Excel / PPT）", primary = true, modifier = Modifier.fillMaxWidth(), onClick = onPick)
-        if (doc.docs.isNotEmpty()) {
+        DocButton("选择文件（文档 / 表格 / 幻灯片 / HTML / JSON / 图片 / PDF 等）", primary = true, modifier = Modifier.fillMaxWidth(), onClick = onPick)
+        if (convDocs.isNotEmpty()) {
             Spacer(Modifier.height(4.dp))
-            Text("工作区中的文档（已关闭标签，可重新打开）", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
-            doc.docs.forEach { d ->
+            Text("本对话中的文档（已关闭标签，可重新打开）", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
+            convDocs.forEach { d ->
                 Row(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(cs.surfaceVariant.copy(alpha = 0.5f))
                         .border(0.5.dp, cs.outlineVariant, RoundedCornerShape(10.dp))
@@ -885,7 +947,7 @@ private fun DocEmptyState(doc: DocumentUiState, vm: AppViewModel, onPick: () -> 
         }
         Spacer(Modifier.height(2.dp))
         Text(
-            "右侧编辑区同时支持：\n· AI 直接修改：在对话里说「把第二段改精简」「把渠道数据补成表格」等，修改会立即显示并保存；\n· 手动编辑：Word 直接点段落修改，Excel 点单元格后直接输入（= 开头为公式），PPT 点标题或要点修改；\n· 自动备份：每次修改都会在后台保留一份完整备份，点右上角备份图标可恢复任意版本。\n· 多文件：顶部标签切换，点 × 仅关闭标签，文件与备份保留在工作区。",
+            "右侧编辑区同时支持：\n· AI 直接修改：在对话里说「把第二段改精简」「把渠道数据补成表格」等，修改会立即显示并保存；\n· 手动编辑：Word 直接点段落修改，Excel 点单元格后直接输入（= 开头为公式），PPT 点标题或要点修改；\n· 自动备份：每次修改都会在后台保留一份完整备份，点右上角备份图标可恢复任意版本。\n· 文件预览：HTML/SVG 网页渲染、JSON 格式化着色、Markdown 富文本、文本/代码等宽查看、图片与 PDF 预览，其他类型可「外部打开」；\n· 多文件：顶部标签统一排列文档与预览标签，点 × 仅关闭标签，文件与备份保留在工作区。",
             style = MaterialTheme.typography.labelSmall,
             color = cs.onSurfaceVariant,
         )
@@ -940,6 +1002,8 @@ private fun SmallEditorButton(text: String, enabled: Boolean = true, onClick: ()
 private fun kindIcon(kind: FileKind?): ImageVector = when (kind) {
     FileKind.XLSX -> AppIcons.Table
     FileKind.PPTX -> AppIcons.Chart
+    FileKind.HTML, FileKind.JSON, FileKind.CODE, FileKind.MARKDOWN -> AppIcons.Code
+    FileKind.IMAGE -> AppIcons.ImageIcon
     else -> AppIcons.FileText
 }
 

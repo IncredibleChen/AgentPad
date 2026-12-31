@@ -21,11 +21,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import com.example.agentpad.data.SearchSource
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -148,12 +152,23 @@ internal fun parseMarkdown(raw: String): List<MdBlock> {
 }
 
 @Composable
-internal fun inlineMarkdown(text: String, color: Color): AnnotatedString {
+internal fun inlineMarkdown(
+    text: String,
+    color: Color,
+    sources: List<SearchSource> = emptyList(),
+    onOpenUrl: (String) -> Unit = {},
+): AnnotatedString {
     val cs = MaterialTheme.colorScheme
-    return remember(text, color, cs.surfaceVariant, cs.secondary) {
+    val openUrl = rememberUpdatedState(onOpenUrl)
+    return remember(text, color, sources, cs.surfaceVariant, cs.secondary, cs.secondaryContainer) {
         buildAnnotatedString {
+            val citeStyle = SpanStyle(
+                color = cs.secondary,
+                fontWeight = FontWeight.SemiBold,
+                background = cs.secondaryContainer,
+            )
             var i = 0
-            while (i < text.length) {
+            loop@ while (i < text.length) {
                 when {
                     text.startsWith("**", i) || text.startsWith("__", i) -> {
                         val marker = text.substring(i, i + 2)
@@ -186,6 +201,43 @@ internal fun inlineMarkdown(text: String, color: Color): AnnotatedString {
                             i++
                         }
                     }
+                    // 引用脚标 [n] 与内嵌原文链接 [标题](https://...)：点击直接打开对应来源原文
+                    text[i] == '[' && sources.isNotEmpty() -> {
+                        val close = text.indexOf(']', i + 1)
+                        if (close > i + 1 && close - i <= 120) {
+                            val label = text.substring(i + 1, close)
+                            val paren = close + 1
+                            val endParen = if (text.startsWith("](", close)) text.indexOf(')', paren + 1) else -1
+                            val url = if (endParen > paren) text.substring(paren + 1, endParen) else ""
+                            val cited = label.toIntOrNull()?.let { sources.getOrNull(it - 1) }
+                            when {
+                                url.startsWith("http://") || url.startsWith("https://") -> {
+                                    pushLink(
+                                        LinkAnnotation.Clickable("source_link", TextLinkStyles(style = citeStyle)) {
+                                            openUrl.value(url)
+                                        },
+                                    )
+                                    append(label)
+                                    pop()
+                                    i = endParen + 1
+                                    continue@loop
+                                }
+                                cited != null && cited.url.isNotBlank() -> {
+                                    pushLink(
+                                        LinkAnnotation.Clickable("source_cite", TextLinkStyles(style = citeStyle)) {
+                                            openUrl.value(cited.url)
+                                        },
+                                    )
+                                    append("[$label]")
+                                    pop()
+                                    i = close + 1
+                                    continue@loop
+                                }
+                            }
+                        }
+                        append(text[i])
+                        i++
+                    }
                     else -> {
                         append(text[i])
                         i++
@@ -197,7 +249,13 @@ internal fun inlineMarkdown(text: String, color: Color): AnnotatedString {
 }
 
 @Composable
-fun MarkdownText(text: String, modifier: Modifier = Modifier, color: Color = MaterialTheme.colorScheme.onSurface) {
+fun MarkdownText(
+    text: String,
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.onSurface,
+    sources: List<SearchSource> = emptyList(),
+    onOpenUrl: (String) -> Unit = {},
+) {
     val cs = MaterialTheme.colorScheme
     val blocks = remember(text) { parseMarkdown(text) }
     // 允许用户长按选中并复制 AI 回答中的任意片段（跨段落 / 列表 / 代码块 / 表格）
@@ -206,7 +264,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier, color: Color = Mat
         blocks.forEach { block ->
             when (block) {
                 is MdBlock.Paragraph -> Text(
-                    inlineMarkdown(block.text, color),
+                    inlineMarkdown(block.text, color, sources, onOpenUrl),
                     style = MaterialTheme.typography.bodyLarge,
                     color = color,
                 )
@@ -217,7 +275,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier, color: Color = Mat
                         else -> MaterialTheme.typography.labelLarge
                     }
                     Text(
-                        inlineMarkdown(block.text, color),
+                        inlineMarkdown(block.text, color, sources, onOpenUrl),
                         style = style,
                         color = color,
                         modifier = Modifier.padding(top = 6.dp),
@@ -231,7 +289,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier, color: Color = Mat
                         modifier = Modifier.width(24.dp),
                     )
                     Text(
-                        inlineMarkdown(block.text, color),
+                        inlineMarkdown(block.text, color, sources, onOpenUrl),
                         style = MaterialTheme.typography.bodyLarge,
                         color = color,
                         modifier = Modifier.weight(1f),
@@ -247,7 +305,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier, color: Color = Mat
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        inlineMarkdown(block.text, cs.onSurfaceVariant),
+                        inlineMarkdown(block.text, cs.onSurfaceVariant, sources, onOpenUrl),
                         style = MaterialTheme.typography.bodyMedium,
                         color = cs.onSurfaceVariant,
                         modifier = Modifier.weight(1f),

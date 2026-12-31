@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -34,20 +35,26 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -88,6 +95,7 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.window.PopupPositionProvider
@@ -97,24 +105,27 @@ import com.example.agentpad.Destination
 import com.example.agentpad.data.AttachmentRef
 import com.example.agentpad.data.BUILTIN_EXPERTS
 import com.example.agentpad.data.BUILTIN_SKILLS
-import com.example.agentpad.data.CONTEXT_OPTIONS
 import com.example.agentpad.data.ChatMessage
 import com.example.agentpad.data.Conversation
 import com.example.agentpad.data.Effort
 import com.example.agentpad.data.LOCAL_EFFORTS
-import com.example.agentpad.data.LocalModelKind
-import com.example.agentpad.data.LocalPresets
+import com.example.agentpad.data.MemoryGuard
+import com.example.agentpad.data.MemoryPressure
 import com.example.agentpad.data.MessageStatus
 import com.example.agentpad.data.ProviderProfile
 import com.example.agentpad.data.Role
 import com.example.agentpad.data.SearchSource
 import com.example.agentpad.data.Skill
+import com.example.agentpad.data.contextLevelsFor
+import com.example.agentpad.data.nearestContextLevelIndex
 import com.example.agentpad.data.effectiveMaxOutput
 import com.example.agentpad.data.formatBytes
 import com.example.agentpad.data.localEffortOf
 import com.example.agentpad.ui.theme.glassSurface
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun ChatScreen(state: AppUiState, vm: AppViewModel, widthClass: WidthClass, onOpenDrawer: (() -> Unit)?) {
@@ -133,6 +144,8 @@ fun ChatScreen(state: AppUiState, vm: AppViewModel, widthClass: WidthClass, onOp
                 } else {
                     val listState = rememberLazyListState()
                     val lastMessage = messages.lastOrNull()
+                    // 提前算好最后一条助手消息 id（O(n) 只算一次，不再在每个 item 里重复扫描）
+                    val lastAssistantId = remember(messages) { messages.lastOrNull { it.role == Role.ASSISTANT }?.id }
                     // 是否跟随流式输出滚动到底部：用户上滑查看历史时暂停自动跟随，回到底部后恢复
                     var followTail by remember { mutableStateOf(true) }
                     LaunchedEffect(listState) {
@@ -149,9 +162,15 @@ fun ChatScreen(state: AppUiState, vm: AppViewModel, widthClass: WidthClass, onOp
                             listState.scrollToItem(messages.lastIndex, BOTTOM_SCROLL_OFFSET)
                         }
                     }
-                    LaunchedEffect(lastMessage?.status, lastMessage?.content?.length, lastMessage?.reasoning?.length) {
-                        if (lastMessage?.status == MessageStatus.STREAMING && followTail && messages.isNotEmpty()) {
-                            listState.scrollToItem(messages.lastIndex, BOTTOM_SCROLL_OFFSET)
+                    // 流式跟随：按 ~160ms 节流滚动（而不是每次 40ms flush 都跳一次），减少重排与视觉抖动
+                    val lastStreaming = lastMessage?.status == MessageStatus.STREAMING
+                    LaunchedEffect(lastMessage?.id, lastStreaming) {
+                        if (!lastStreaming) return@LaunchedEffect
+                        while (true) {
+                            if (followTail && messages.isNotEmpty()) {
+                                listState.scrollToItem(messages.lastIndex, BOTTOM_SCROLL_OFFSET)
+                            }
+                            delay(160)
                         }
                     }
                     LazyColumn(
@@ -161,7 +180,6 @@ fun ChatScreen(state: AppUiState, vm: AppViewModel, widthClass: WidthClass, onOp
                         verticalArrangement = Arrangement.spacedBy(22.dp),
                     ) {
                         items(messages, key = { it.id }) { msg ->
-                            val lastAssistantId = messages.lastOrNull { it.role == Role.ASSISTANT }?.id
                             val searchingNote = if (state.searching && state.searchStatus.isNotBlank() && msg.id == lastAssistantId) {
                                 state.searchStatus
                             } else {
@@ -174,6 +192,8 @@ fun ChatScreen(state: AppUiState, vm: AppViewModel, widthClass: WidthClass, onOp
                                 searchNote = searchingNote,
                                 onCopy = { text -> copyToClipboard(context, text) },
                                 onRegenerate = { vm.regenerate() },
+                                onEdit = { vm.editUserMessage(msg.id) },
+                                onOpenFile = { file -> vm.openFilePreview(file) },
                             )
                         }
                     }
@@ -238,11 +258,47 @@ private fun ChatTopBar(
             TextAction("模型设置", onClick = { vm.openModelSettings(0) }, tint = cs.secondary)
         }
         if (state.doc.activeId != null || state.doc.docs.isNotEmpty() || state.auxOpen) {
-            PillChip(
-                text = if (state.doc.openDocs.isNotEmpty()) "文档 ${state.doc.openDocs.size}" else "文档",
-                selected = state.auxOpen,
-                onClick = { if (state.auxOpen) vm.closeAux() else vm.setAuxTab(1) },
-            )
+            // 右上角：侧边栏图标（替代原「文档」文字胶囊），点击展开/收起右侧文档栏；打开的标签数用角标显示
+            val newFileBadge = state.sidebarNewFiles
+            val selected = state.auxOpen
+            val bg = if (selected) cs.secondaryContainer else cs.surfaceVariant
+            val fg = if (selected) cs.onSecondaryContainer else cs.onSurfaceVariant
+            val border = if (selected) cs.secondary.copy(alpha = 0.55f) else cs.outline
+            Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(bg)
+                        .border(1.dp, border, RoundedCornerShape(10.dp))
+                        .clickable { if (state.auxOpen) vm.closeAux() else vm.setAuxTab(1) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = AppIcons.PanelRight,
+                        contentDescription = if (newFileBadge > 0) "文档侧边栏（有 $newFileBadge 个新文件）" else "文档侧边栏",
+                        tint = fg,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+                if (newFileBadge > 0) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = (-1).dp, y = 1.dp)
+                            .size(15.dp)
+                            .clip(CircleShape)
+                            .background(cs.secondary),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (newFileBadge > 9) "9+" else newFileBadge.toString(),
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, lineHeight = 9.sp),
+                            color = cs.onSecondary,
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.width(6.dp))
         }
     }
@@ -306,10 +362,14 @@ private fun MessageItem(
     searchNote: String? = null,
     onCopy: (String) -> Unit,
     onRegenerate: () -> Unit,
+    onEdit: () -> Unit = {},
+    onOpenFile: (AttachmentRef) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
+    val uriHandler = LocalUriHandler.current
+    val openSourceUrl: (String) -> Unit = { url -> runCatching { uriHandler.openUri(url) } }
     when (msg.role) {
-        Role.USER -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Role.USER -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             Column(
                 Modifier
                     .widthIn(max = 600.dp)
@@ -323,12 +383,21 @@ private fun MessageItem(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        msg.attachments.forEach { file -> SentFileChip(file) }
+                        msg.attachments.forEach { file -> SentFileChip(file, onPreview = { onOpenFile(file) }) }
                     }
                     if (msg.content.isNotBlank()) Spacer(Modifier.height(8.dp))
                 }
                 if (msg.content.isNotBlank()) {
-                    Text(msg.content, style = MaterialTheme.typography.bodyLarge, color = cs.onSurface)
+                    // 与 AI 回答一致：允许长按选中自己提问中的任意文字并复制
+                    SelectionContainer {
+                        Text(msg.content, style = MaterialTheme.typography.bodyLarge, color = cs.onSurface)
+                    }
+                }
+            }
+            if (msg.content.isNotBlank()) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
+                    IconTextAction(AppIcons.Copy, "复制", onClick = { onCopy(msg.content) })
+                    IconTextAction(AppIcons.Pen, "编辑", onClick = onEdit)
                 }
             }
         }
@@ -419,7 +488,7 @@ private fun MessageItem(
                 msg.status == MessageStatus.ERROR -> {
                     Column {
                         if (msg.content.isNotBlank()) {
-                            MarkdownText(msg.content)
+                            MarkdownText(msg.content, sources = msg.sources, onOpenUrl = openSourceUrl)
                             Spacer(Modifier.height(8.dp))
                         }
                         Box(
@@ -437,7 +506,11 @@ private fun MessageItem(
                     Text("已停止生成", style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
                 }
                 else -> {
-                    MarkdownText(msg.content + if (msg.status == MessageStatus.STREAMING) " ▍" else "")
+                    MarkdownText(
+                        msg.content + if (msg.status == MessageStatus.STREAMING) " ▍" else "",
+                        sources = msg.sources,
+                        onOpenUrl = openSourceUrl,
+                    )
                 }
             }
             if (msg.sources.isNotEmpty()) {
@@ -459,6 +532,12 @@ private fun MessageItem(
         }
     }
 }
+
+/** 来源卡片展示用：把 percent-encoded 的中文路径 / 查询解码成可读文本；仅用于展示，点击打开仍用原始 URL。 */
+private fun prettyUrlForDisplay(url: String): String = runCatching {
+    // 先把字面量 '+' 保护起来，避免 URLDecoder 把它当成空格
+    java.net.URLDecoder.decode(url.replace("+", "%2B"), "UTF-8")
+}.getOrDefault(url)
 
 /** 回答下方的「参考来源」列表：编号 / 标题 / 站点·时间 / 摘要，点击在浏览器打开原文。 */
 @Composable
@@ -519,6 +598,16 @@ private fun MessageSources(sources: List<SearchSource>) {
                     if (meta.isNotBlank()) {
                         Text(meta, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    if (src.url.isNotBlank()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            prettyUrlForDisplay(src.url),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.secondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     if (src.snippet.isNotBlank()) {
                         Spacer(Modifier.height(2.dp))
                         Text(
@@ -557,6 +646,9 @@ private fun Composer(state: AppUiState, vm: AppViewModel, profile: ProviderProfi
     var menuOpen by remember { mutableStateOf(false) }
     var anchorBounds by remember { mutableStateOf(Rect.Zero) }
     var hasAnchor by remember { mutableStateOf(false) }
+    var enhanceMenuOpen by remember { mutableStateOf(false) }
+    var enhanceAnchor by remember { mutableStateOf(Rect.Zero) }
+    var hasEnhanceAnchor by remember { mutableStateOf(false) }
 
     // 外接键盘或模拟器键盘：用于展示 Enter 发送提示，并把回车键接入发送
     val configuration = LocalConfiguration.current
@@ -564,10 +656,12 @@ private fun Composer(state: AppUiState, vm: AppViewModel, profile: ProviderProfi
         configuration.hardKeyboardHidden != Configuration.HARDKEYBOARDHIDDEN_YES
     val submit = { if (!state.streaming) vm.send() }
     // 输入框保留光标位置：Shift + Enter 在光标处插入换行（而不是依赖系统对组合键的处理）
-    var input by remember { mutableStateOf(TextFieldValue(state.draft)) }
-    LaunchedEffect(state.draft) {
-        if (state.draft != input.text) {
-            input = TextFieldValue(state.draft)
+    // 草稿走独立的 vm.draft 流：打字只更新输入框本身，不再触发全局状态与整个界面的重组
+    val draftFromVm by vm.draft.collectAsState()
+    var input by remember { mutableStateOf(TextFieldValue(draftFromVm)) }
+    LaunchedEffect(draftFromVm) {
+        if (draftFromVm != input.text) {
+            input = TextFieldValue(draftFromVm)
         }
     }
 
@@ -654,7 +748,7 @@ private fun Composer(state: AppUiState, vm: AppViewModel, profile: ProviderProfi
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         state.pendingFiles.forEach { file ->
-                            PendingFileChip(file, onRemove = { vm.removePending(file.id) })
+                            PendingFileChip(file, onPreview = { vm.openFilePreview(file) }, onRemove = { vm.removePending(file.id) })
                         }
                     }
                 }
@@ -662,7 +756,7 @@ private fun Composer(state: AppUiState, vm: AppViewModel, profile: ProviderProfi
                     value = input,
                     onValueChange = { v ->
                         input = v
-                        vm.setDraft(v.text)
+                        vm.updateDraft(v.text)
                     },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -675,7 +769,7 @@ private fun Composer(state: AppUiState, vm: AppViewModel, profile: ProviderProfi
                                     val sel = cur.selection
                                     val newText = cur.text.replaceRange(sel.min, sel.max, "\n")
                                     input = TextFieldValue(newText, TextRange(sel.min + 1))
-                                    vm.setDraft(newText)
+                                    vm.updateDraft(newText)
                                     true
                                 } else {
                                     submit()
@@ -692,7 +786,7 @@ private fun Composer(state: AppUiState, vm: AppViewModel, profile: ProviderProfi
                     keyboardActions = KeyboardActions(onSend = { submit() }),
                     decorationBox = { inner ->
                         Box(contentAlignment = Alignment.TopStart) {
-                            if (state.draft.isEmpty()) {
+                            if (input.text.isEmpty()) {
                                 Text(
                                     when {
                                         profile == null -> "配置模型后即可开始对话…"
@@ -768,10 +862,90 @@ private fun Composer(state: AppUiState, vm: AppViewModel, profile: ProviderProfi
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (profile != null) {
+                            // 内存 + 上下文合并为一个资源胶囊，减少底部胶囊数量（窄屏更不容易挤压发送键）
+                            ResourcesChip(state, vm, profile)
+                            Spacer(Modifier.width(2.dp))
                             ComposerModelChip(state, vm, profile, widthClass)
                         }
                     }
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(6.dp))
+                    val enhancing = state.enhancingPrompt
+                    val enhanceProfile = vm.promptEnhanceProfile(state)
+                    val customEnhance = state.settings.promptEnhanceProfileId.isNotBlank() &&
+                        state.profiles.any { it.id == state.settings.promptEnhanceProfileId }
+                    val starTint = when {
+                        enhancing -> cs.onSecondaryContainer
+                        enhanceMenuOpen -> cs.onSecondaryContainer
+                        customEnhance || (profile != null && input.text.isNotBlank()) -> cs.secondary
+                        else -> cs.onSurfaceVariant.copy(alpha = 0.6f)
+                    }
+                    Box(
+                        Modifier.onGloballyPositioned { coords: LayoutCoordinates ->
+                            enhanceAnchor = coords.boundsInWindow()
+                            hasEnhanceAnchor = true
+                        },
+                    ) {
+                        Box(
+                            Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    when {
+                                        enhancing || enhanceMenuOpen -> cs.secondaryContainer
+                                        else -> cs.surfaceVariant
+                                    },
+                                )
+                                .clickable(enabled = !state.importingFile) {
+                                    if (enhancing) vm.enhancePrompt() else enhanceMenuOpen = true
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (enhancing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = cs.onSecondaryContainer,
+                                    strokeWidth = 2.dp,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = AppIcons.Star,
+                                    contentDescription = "增强提示词（选择模型）",
+                                    tint = starTint,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                            }
+                        }
+                        if (customEnhance && !enhancing) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(7.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(cs.secondary),
+                            )
+                        }
+                        if (enhanceMenuOpen && hasEnhanceAnchor && !enhancing) {
+                            PromptEnhancePopup(
+                                anchor = enhanceAnchor,
+                                widthClass = widthClass,
+                                state = state,
+                                vm = vm,
+                                draftBlank = input.text.isBlank(),
+                                onDismiss = { enhanceMenuOpen = false },
+                            )
+                        }
+                    }
+                    if (enhancing) {
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            enhanceProfile?.displayName?.take(12) ?: "增强中",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
                     if (state.streaming) {
                         Box(
                             Modifier
@@ -784,7 +958,7 @@ private fun Composer(state: AppUiState, vm: AppViewModel, profile: ProviderProfi
                             Icon(AppIcons.Stop, contentDescription = "停止生成", tint = cs.onPrimary, modifier = Modifier.size(16.dp))
                         }
                     } else {
-                        val canSend = (state.draft.isNotBlank() || state.pendingFiles.isNotEmpty()) && profile != null
+                        val canSend = (input.text.isNotBlank() || state.pendingFiles.isNotEmpty()) && profile != null
                         Box(
                             Modifier
                                 .size(38.dp)
@@ -822,6 +996,249 @@ private fun Composer(state: AppUiState, vm: AppViewModel, profile: ProviderProfi
                     color = cs.onSurfaceVariant.copy(alpha = 0.65f),
                 )
             }
+        }
+    }
+}
+
+// ---------- 增强提示词模型选择弹层 ----------
+
+/**
+ * 星星增强提示词弹层：可选「跟随当前模型」或指定某个 API / 本地配置档来改写草稿，
+ * 选择会持久化到设置（promptEnhanceProfileId），下次打开仍保留；底部按钮触发增强。
+ */
+@Composable
+private fun PromptEnhancePopup(
+    anchor: Rect,
+    widthClass: WidthClass,
+    state: AppUiState,
+    vm: AppViewModel,
+    draftBlank: Boolean,
+    onDismiss: () -> Unit,
+) {
+    val density = LocalDensity.current
+    val compact = widthClass == WidthClass.COMPACT
+    val gapPx = with(density) { 8.dp.roundToPx() }
+    val provider = remember(density) {
+        object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect,
+                windowSize: IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: IntSize,
+            ): IntOffset {
+                val x = (anchorBounds.right - popupContentSize.width)
+                    .coerceIn(gapPx, (windowSize.width - popupContentSize.width - gapPx).coerceAtLeast(gapPx))
+                val y = (anchorBounds.top - popupContentSize.height - gapPx).coerceAtLeast(gapPx)
+                return IntOffset(x, y)
+            }
+        }
+    }
+    val cs = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(18.dp)
+    val storedId = state.settings.promptEnhanceProfileId
+    val selectedId = if (storedId.isNotBlank() && state.profiles.any { it.id == storedId }) storedId else ""
+    val selected = vm.promptEnhanceProfile(state)
+    val apis = state.profiles.filter { !it.isLocal }
+    val locals = state.profiles.filter { it.isLocal }
+    val canRun = !draftBlank && selected != null && !state.streaming && !state.enhancingPrompt
+
+    Popup(
+        popupPositionProvider = provider,
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true, dismissOnClickOutside = true, dismissOnBackPress = true),
+    ) {
+        Column(
+            Modifier
+                .width(if (compact) 300.dp else 340.dp)
+                .heightIn(max = 470.dp)
+                .shadow(22.dp, shape)
+                .glassSurface(shape = shape, base = cs.surface, border = cs.outline, overlay = true)
+                .padding(horizontal = 6.dp, vertical = 8.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(AppIcons.Star, contentDescription = null, tint = cs.secondary, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("增强提示词", style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
+                    Text(
+                        "选择用哪个模型改写输入框里的提示词",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                val active = state.activeProfile
+                EnhanceModelRow(
+                    title = "跟随当前模型",
+                    subtitle = if (active != null) {
+                        "当前会话：${active.displayName} · ${if (active.isLocal) "本地部署" else "调用 API"}"
+                    } else {
+                        "当前会话未配置模型"
+                    },
+                    selected = selectedId.isEmpty(),
+                    onClick = { vm.setPromptEnhanceProfile(null) },
+                )
+                if (apis.isNotEmpty()) {
+                    ThinDivider(Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                    ModelGroupLabel("调用 API", apis.size)
+                    apis.forEach { p ->
+                        EnhanceModelProfileRow(
+                            p = p,
+                            selected = selectedId == p.id,
+                            onClick = { vm.setPromptEnhanceProfile(p.id) },
+                        )
+                    }
+                }
+                if (locals.isNotEmpty()) {
+                    ThinDivider(Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                    ModelGroupLabel("本地部署", locals.size)
+                    locals.forEach { p ->
+                        EnhanceModelProfileRow(
+                            p = p,
+                            selected = selectedId == p.id,
+                            onClick = { vm.setPromptEnhanceProfile(p.id) },
+                        )
+                    }
+                }
+                if (apis.isEmpty() && locals.isEmpty()) {
+                    Text(
+                        "还没有可用的模型配置。请先到「模型设置」添加 API 调用或部署本地模型。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    )
+                }
+            }
+            ThinDivider(Modifier.padding(horizontal = 8.dp, vertical = 6.dp))
+            Column(Modifier.padding(horizontal = 8.dp, vertical = 2.dp)) {
+                if (selected != null) {
+                    Text(
+                        "本次使用：${selected.displayName}${if (selected.isLocal) "（本地）" else "（API）"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                }
+                PillButton(
+                    text = "用所选模型增强提示词",
+                    primary = true,
+                    enabled = canRun,
+                    icon = AppIcons.Star,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        onDismiss()
+                        vm.enhancePrompt()
+                    },
+                )
+                val hint = when {
+                    state.streaming -> "正在生成回答，请先停止后再增强"
+                    draftBlank -> "先在输入框输入需求，再点此增强"
+                    selected == null -> "请先到「模型设置」配置 API 或部署本地模型"
+                    else -> "仅改写提示词、不会发送消息；所选模型会记住"
+                }
+                Text(
+                    hint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EnhanceModelProfileRow(p: ProviderProfile, selected: Boolean, onClick: () -> Unit) {
+    EnhanceModelRow(
+        title = p.displayName,
+        subtitle = when {
+            p.isLocal -> "本地模型 · ${p.model}"
+            p.model.isNotBlank() && p.model != p.displayName -> p.model
+            else -> "调用 API"
+        },
+        badge = if (p.isLocal) "本地" else null,
+        trailing = formatTokens(p.contextInput),
+        selected = selected,
+        onClick = onClick,
+    )
+}
+
+@Composable
+private fun EnhanceModelRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    badge: String? = null,
+    trailing: String? = null,
+) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 1.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) cs.secondaryContainer.copy(alpha = 0.5f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(16.dp)
+                .clip(RoundedCornerShape(50))
+                .border(1.5.dp, if (selected) cs.secondary else cs.outline, RoundedCornerShape(50)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selected) {
+                Box(Modifier.size(8.dp).clip(RoundedCornerShape(50)).background(cs.secondary))
+            }
+        }
+        Spacer(Modifier.width(9.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = cs.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (badge != null) {
+                    Spacer(Modifier.width(5.dp))
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(cs.secondaryContainer)
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) {
+                        Text(badge, style = MaterialTheme.typography.labelSmall, color = cs.onSecondaryContainer)
+                    }
+                }
+            }
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = cs.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (trailing != null) {
+            Spacer(Modifier.width(8.dp))
+            Text(trailing, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
+        }
+        if (selected) {
+            Spacer(Modifier.width(6.dp))
+            Icon(AppIcons.Check, contentDescription = "已选", tint = cs.secondary, modifier = Modifier.size(15.dp))
         }
     }
 }
@@ -1074,9 +1491,17 @@ private fun SkillsPanel(state: AppUiState, vm: AppViewModel, onPickLocalSkill: (
     val filtered = if (query.isBlank()) all else all.filter {
         it.name.contains(query, ignoreCase = true) || it.tag.contains(query, ignoreCase = true) || it.desc.contains(query, ignoreCase = true)
     }
-    val appliedPrompt = state.currentConversation?.systemPrompt.orEmpty()
+    val mountedIds = state.currentConversation?.skillIds.orEmpty()
     Column(Modifier.fillMaxWidth().padding(horizontal = 2.dp)) {
         MenuSearchField(query, { query = it }, "搜索技能")
+        if (mountedIds.isNotEmpty()) {
+            Text(
+                "当前会话已挂载 ${mountedIds.size} 个技能 · 点选可继续挂载或卸载",
+                style = MaterialTheme.typography.labelSmall,
+                color = cs.secondary,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp),
+            )
+        }
         Column(
             Modifier.fillMaxWidth().heightIn(max = 286.dp).verticalScroll(rememberScrollState()),
         ) {
@@ -1084,16 +1509,13 @@ private fun SkillsPanel(state: AppUiState, vm: AppViewModel, onPickLocalSkill: (
                 MenuHintText("没有匹配的技能，换个关键词试试")
             }
             filtered.forEach { skill ->
-                val applied = appliedPrompt == skill.prompt
+                val applied = skill.id in mountedIds
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 4.dp, vertical = 1.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable {
-                            vm.applySkill(skill)
-                            onDismiss()
-                        }
+                        .clickable { vm.toggleSkillInConversation(skill.id) }
                         .padding(horizontal = 8.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1130,7 +1552,7 @@ private fun SkillsPanel(state: AppUiState, vm: AppViewModel, onPickLocalSkill: (
             }
         }
         MenuDivider()
-        MenuFooterRow(AppIcons.Upload, "从本地添加技能", onPickLocalSkill)
+        MenuFooterRow(AppIcons.Upload, "从本地添加技能（SKILL.md / zip）", onPickLocalSkill)
         MenuFooterRow(AppIcons.Settings, "管理技能") {
             vm.openExtension(0)
             onDismiss()
@@ -1145,7 +1567,7 @@ private fun ExpertsPanel(state: AppUiState, vm: AppViewModel, onDismiss: () -> U
     val filtered = if (query.isBlank()) BUILTIN_EXPERTS else BUILTIN_EXPERTS.filter {
         it.name.contains(query, ignoreCase = true) || it.tag.contains(query, ignoreCase = true) || it.desc.contains(query, ignoreCase = true)
     }
-    val appliedPrompt = state.currentConversation?.systemPrompt.orEmpty()
+    val mountedIds = state.currentConversation?.skillIds.orEmpty()
     Column(Modifier.fillMaxWidth().padding(horizontal = 2.dp)) {
         MenuSearchField(query, { query = it }, "搜索专家")
         Column(
@@ -1155,16 +1577,13 @@ private fun ExpertsPanel(state: AppUiState, vm: AppViewModel, onDismiss: () -> U
                 MenuHintText("没有匹配的专家，可到扩展中心查看全部")
             }
             filtered.forEach { expert ->
-                val applied = appliedPrompt == expert.prompt
+                val applied = expert.id in mountedIds
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 4.dp, vertical = 1.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable {
-                            vm.applySkill(expert)
-                            onDismiss()
-                        }
+                        .clickable { vm.toggleSkillInConversation(expert.id) }
                         .padding(horizontal = 8.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1558,6 +1977,228 @@ private fun WebSearchChip(state: AppUiState, vm: AppViewModel) {
     }
 }
 
+/**
+ * 输入区「资源」胶囊：把原先的「剩余内存」与「上下文」两个胶囊合并为一个，
+ * 点击后下拉同时提供内存 / 存储换出详情与上下文窗口设置，减少底部操作栏的拥挤。
+ */
+@Composable
+private fun ResourcesChip(state: AppUiState, vm: AppViewModel, profile: ProviderProfile) {
+    val cs = MaterialTheme.colorScheme
+    val mem = state.memory
+    val pressure = mem.pressure
+    val tint = when (pressure) {
+        MemoryPressure.NORMAL -> cs.onSurfaceVariant
+        MemoryPressure.ELEVATED -> cs.tertiary
+        MemoryPressure.CRITICAL -> cs.error
+    }
+    val dot = when (pressure) {
+        MemoryPressure.NORMAL -> cs.primary.copy(alpha = 0.75f)
+        MemoryPressure.ELEVATED -> cs.tertiary
+        MemoryPressure.CRITICAL -> cs.error
+    }
+    val levels = remember(profile.isLocal) { contextLevelsFor(profile.isLocal) }
+    val current = profile.contextInput
+    val currentLabel = levels.firstOrNull { it.first == current }?.second ?: formatTokens(current)
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(50))
+                .clickable { expanded = true }
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(6.dp).clip(RoundedCornerShape(50)).background(dot))
+            Spacer(Modifier.width(5.dp))
+            Text(
+                "${MemoryGuard.chipLabel(mem)} · 上下文 $currentLabel",
+                style = MaterialTheme.typography.labelMedium,
+                color = tint,
+                maxLines = 1,
+            )
+            Spacer(Modifier.width(2.dp))
+            Icon(AppIcons.ChevronDown, contentDescription = "内存与上下文设置", tint = tint, modifier = Modifier.size(13.dp))
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            Column(Modifier.heightIn(max = 560.dp).verticalScroll(rememberScrollState())) {
+                MemoryMenuContent(state, vm, onClose = { expanded = false })
+                ThinDivider(Modifier.padding(horizontal = 14.dp))
+                ContextMenuContent(state, vm, profile)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MemoryInfoRow(label: String, value: String) {
+    val cs = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant, modifier = Modifier.weight(1f))
+        Text(value, style = MaterialTheme.typography.labelMedium, color = cs.onSurface)
+    }
+}
+
+@Composable
+private fun MemoryMenuContent(state: AppUiState, vm: AppViewModel, onClose: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val mem = state.memory
+    val pressure = mem.pressure
+    val swappedCount = remember(state.conversations) { state.conversations.count { it.swapped } }
+    Column(Modifier.width(304.dp).padding(horizontal = 14.dp, vertical = 10.dp)) {
+        Text("内存与存储换出", style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
+        Spacer(Modifier.height(6.dp))
+        MemoryInfoRow(
+            "系统可用",
+            if (mem.valid) "${MemoryGuard.formatMb(mem.availMb)} / ${MemoryGuard.formatMb(mem.totalMb)}（${(mem.availRatio * 100).roundToInt()}%）" else "—",
+        )
+        MemoryInfoRow("应用占用", if (mem.pssMb > 0) "${MemoryGuard.formatMb(mem.pssMb)}（PSS）" else "—")
+        MemoryInfoRow("已换出到存储", "$swappedCount 个会话 · ${formatBytes(state.swapBytes)}")
+        Spacer(Modifier.height(4.dp))
+        Text(
+            when (pressure) {
+                MemoryPressure.NORMAL ->
+                    "内存充足。内存紧张时（系统可用偏低或收到低内存回调），非当前会话的消息正文会自动落盘换出，" +
+                        "内存里只保留标题/时间占位；切回该会话时自动从存储读回，历史不会丢失。"
+                MemoryPressure.ELEVATED ->
+                    "内存偏低：正在把非当前会话的消息正文自动换出到存储以减轻内存压力；切回该会话会自动读回。"
+                MemoryPressure.CRITICAL ->
+                    "内存危险：已加大换出力度；若当前空闲，还会卸载本地模型以释放内存，下次提问时重新加载。"
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = cs.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            TextButton(
+                onClick = {
+                    onClose()
+                    vm.releaseMemoryToStorage()
+                },
+            ) {
+                Text("立即把部分压力转移到存储", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContextMenuContent(state: AppUiState, vm: AppViewModel, profile: ProviderProfile) {
+    val cs = MaterialTheme.colorScheme
+    val levels = remember(profile.isLocal) { contextLevelsFor(profile.isLocal) }
+    val current = profile.contextInput
+    val levelIdx = remember(profile.isLocal, current) { nearestContextLevelIndex(levels, current) }
+    val exactLevelLabel = levels.firstOrNull { it.first == current }?.second
+    Column(Modifier.width(304.dp).padding(horizontal = 14.dp, vertical = 10.dp)) {
+        // 拖动中的临时档位（松手后才提交，避免拖动过程反复保存与刷 toast）
+        var dragIndex by remember(profile.id) { mutableStateOf(levelIdx.toFloat()) }
+        // 档位从外部变化（保存 / 切换到别的模型）时同步滑杆
+        LaunchedEffect(levelIdx) { dragIndex = levelIdx.toFloat() }
+        val shownIdx = dragIndex.roundToInt().coerceIn(0, levels.lastIndex)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("上下文窗口", style = MaterialTheme.typography.titleSmall, color = cs.onSurface, modifier = Modifier.weight(1f))
+            Text(
+                if (shownIdx == levelIdx) {
+                    "${formatTokens(current)} tokens · 第 ${levelIdx + 1}/${levels.size} 档"
+                } else {
+                    "松手应用：${levels[shownIdx].second} · ${formatTokens(levels[shownIdx].first)}"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = cs.secondary,
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            (if (profile.isLocal) "本地模型上下文 1K–8K；增大可容纳更长对话，但更占内存"
+            else "远程模型输入上下文 32K–1M；决定随请求携带的历史上限") +
+                if (exactLevelLabel == null) "（当前 ${formatTokens(current)} tokens 为自定义值，最近档 ${levels[levelIdx].second}）" else "",
+            style = MaterialTheme.typography.labelSmall,
+            color = cs.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(2.dp))
+        Slider(
+            value = dragIndex,
+            onValueChange = { dragIndex = it.coerceIn(0f, (levels.size - 1).toFloat()) },
+            onValueChangeFinished = {
+                val idx = dragIndex.roundToInt().coerceIn(0, levels.lastIndex)
+                dragIndex = idx.toFloat()
+                val target = levels[idx].first
+                if (target != profile.contextInput) vm.setContextForProfile(profile.id, target)
+            },
+            valueRange = 0f..(levels.size - 1).toFloat(),
+            steps = (levels.size - 2).coerceAtLeast(0),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            levels.forEachIndexed { idx, (_, label) ->
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (idx == shownIdx) cs.secondary else cs.onSurfaceVariant,
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            levels.forEachIndexed { idx, (tokens, label) ->
+                val selected = tokens == current
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(50))
+                        .background(if (selected) cs.secondaryContainer else cs.surfaceVariant)
+                        .clickable {
+                            dragIndex = idx.toFloat()
+                            if (tokens != current) vm.setContextForProfile(profile.id, tokens)
+                        }
+                        .padding(vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (selected) cs.onSecondaryContainer else cs.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        ThinDivider()
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("上下文不足时自动压缩较早对话", style = MaterialTheme.typography.labelMedium, color = cs.onSurface)
+                Text(
+                    if (state.settings.autoCompactHistory) "已开启 · 保留最近几轮完整，旧对话按预算压缩为头尾摘要，避免直接报超限"
+                    else "已关闭 · 不再压缩较早对话，超出时仅压缩工具结果或提示超限",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Switch(
+                checked = state.settings.autoCompactHistory,
+                onCheckedChange = { vm.setAutoCompactHistory(it) },
+            )
+        }
+        if (profile.isLocal) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "由「MobiInfer 引擎设置」统一管理（8K–128K）；修改后需在「本地模型」页重新加载模型生效。",
+                style = MaterialTheme.typography.labelSmall,
+                color = cs.onSurfaceVariant,
+            )
+        } else {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "已与「模型设置 → API 配置」同步；下轮请求按新窗口自动裁剪 / 压缩历史。",
+                style = MaterialTheme.typography.labelSmall,
+                color = cs.onSurfaceVariant,
+            )
+        }
+    }
+}
+
 @Composable
 private fun ComposerModelChip(
     state: AppUiState,
@@ -1572,6 +2213,11 @@ private fun ComposerModelChip(
     LaunchedEffect(expanded) { if (expanded) previewId = profile.id }
     val preview = state.profiles.firstOrNull { it.id == previewId } ?: profile
     val showDetail = widthClass != WidthClass.COMPACT && state.profiles.isNotEmpty()
+    // 模型列表分组：远程「调用 API」配置在上，本地部署模型在下，避免两类混排难找
+    val apiProfiles = state.profiles.filterNot { it.isLocal }
+    val localProfiles = if (state.settings.localModelEnabled) state.profiles.filter { it.isLocal } else emptyList()
+    // 加宽弹窗：带详情卡时左列 356dp，窄屏仅左列时 300dp
+    val listWidth = if (showDetail) 356.dp else 300.dp
 
     Box(modifier) {
         Row(
@@ -1593,74 +2239,44 @@ private fun ComposerModelChip(
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             Row(Modifier.height(IntrinsicSize.Min)) {
-                Column(Modifier.width(264.dp).padding(vertical = 4.dp)) {
+                Column(Modifier.width(listWidth).padding(vertical = 4.dp)) {
                     Text(
                         "选择模型",
                         style = MaterialTheme.typography.labelSmall,
                         color = cs.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                     )
-                    state.profiles.forEach { p ->
-                        val active = p.id == profile.id
-                        val isPreview = p.id == previewId
-                        val interaction = remember(p.id) { MutableInteractionSource() }
-                        val hovered by interaction.collectIsHoveredAsState()
-                        LaunchedEffect(hovered) { if (hovered) previewId = p.id }
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .hoverable(interaction)
-                                .clickable(
-                                    interactionSource = interaction,
-                                    indication = LocalIndication.current,
-                                ) {
+                    if (apiProfiles.isNotEmpty()) {
+                        ModelGroupLabel("调用 API", apiProfiles.size)
+                        apiProfiles.forEach { p ->
+                            ModelProfileItem(
+                                p = p,
+                                active = p.id == profile.id,
+                                isPreview = p.id == previewId,
+                                onPreview = { previewId = it },
+                                onSelect = {
                                     expanded = false
-                                    vm.selectProfileForConversation(p.id)
-                                }
-                                .background(if (isPreview) cs.surfaceVariant else Color.Transparent)
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        p.displayName,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = cs.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false),
-                                    )
-                                    if (p.isLocal) {
-                                        Spacer(Modifier.width(5.dp))
-                                        Box(
-                                            Modifier.clip(RoundedCornerShape(50)).background(cs.secondaryContainer).padding(horizontal = 5.dp, vertical = 1.dp),
-                                        ) {
-                                            Text("本地", style = MaterialTheme.typography.labelSmall, color = cs.onSecondaryContainer)
-                                        }
-                                    }
-                                }
-                                if (p.model.isNotBlank() && p.model != p.displayName) {
-                                    Text(
-                                        if (p.isLocal) "本地模型 · ${p.model}" else p.model,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = cs.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                formatTokens(p.contextInput),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = cs.onSurfaceVariant,
+                                    vm.selectProfileForConversation(it)
+                                },
                             )
-                            if (active) {
-                                Spacer(Modifier.width(6.dp))
-                                Icon(AppIcons.Check, contentDescription = "使用中", tint = cs.secondary, modifier = Modifier.size(15.dp))
-                            }
+                        }
+                    }
+                    if (localProfiles.isNotEmpty()) {
+                        if (apiProfiles.isNotEmpty()) {
+                            ThinDivider(Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+                        }
+                        ModelGroupLabel("本地部署", localProfiles.size)
+                        localProfiles.forEach { p ->
+                            ModelProfileItem(
+                                p = p,
+                                active = p.id == profile.id,
+                                isPreview = p.id == previewId,
+                                onPreview = { previewId = it },
+                                onSelect = {
+                                    expanded = false
+                                    vm.selectProfileForConversation(it)
+                                },
+                            )
                         }
                     }
                     ThinDivider(Modifier.padding(vertical = 4.dp))
@@ -1687,6 +2303,97 @@ private fun ComposerModelChip(
     }
 }
 
+/** 模型选择弹窗的分组标题（如「调用 API」「本地部署」）及条目数。 */
+@Composable
+private fun ModelGroupLabel(title: String, count: Int) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(title, style = MaterialTheme.typography.labelSmall, color = cs.secondary)
+        Box(
+            Modifier
+                .clip(RoundedCornerShape(50))
+                .background(cs.surfaceVariant)
+                .padding(horizontal = 6.dp, vertical = 1.dp),
+        ) {
+            Text("$count", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
+        }
+    }
+}
+
+/** 模型选择弹窗中的单个模型条目：悬停/点击右侧详情卡预览，点击本行则切换到该配置。 */
+@Composable
+private fun ModelProfileItem(
+    p: ProviderProfile,
+    active: Boolean,
+    isPreview: Boolean,
+    onPreview: (String) -> Unit,
+    onSelect: (String) -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val interaction = remember(p.id) { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    LaunchedEffect(hovered) { if (hovered) onPreview(p.id) }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .hoverable(interaction)
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+            ) { onSelect(p.id) }
+            .background(if (isPreview) cs.surfaceVariant else Color.Transparent)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    p.displayName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = cs.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (p.isLocal) {
+                    Spacer(Modifier.width(5.dp))
+                    Box(
+                        Modifier.clip(RoundedCornerShape(50)).background(cs.secondaryContainer).padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) {
+                        Text("本地", style = MaterialTheme.typography.labelSmall, color = cs.onSecondaryContainer)
+                    }
+                }
+            }
+            if (p.model.isNotBlank() && p.model != p.displayName) {
+                Text(
+                    if (p.isLocal) "本地模型 · ${p.model}" else p.model,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(
+            formatTokens(p.contextInput),
+            style = MaterialTheme.typography.labelSmall,
+            color = cs.onSurfaceVariant,
+        )
+        if (active) {
+            Spacer(Modifier.width(6.dp))
+            Icon(AppIcons.Check, contentDescription = "使用中", tint = cs.secondary, modifier = Modifier.size(15.dp))
+        }
+    }
+}
+
 @Composable
 private fun ModelDetailCard(vm: AppViewModel, profile: ProviderProfile, active: Boolean) {
     val cs = MaterialTheme.colorScheme
@@ -1694,7 +2401,7 @@ private fun ModelDetailCard(vm: AppViewModel, profile: ProviderProfile, active: 
     val context = profile.contextInput
     Column(
         Modifier
-            .width(312.dp)
+            .width(348.dp)
             .background(cs.surface)
             .padding(14.dp),
     ) {
@@ -1829,8 +2536,7 @@ private fun ModelDetailCard(vm: AppViewModel, profile: ProviderProfile, active: 
 
         if (profile.isLocal) {
             val localKey = profile.localModelId.orEmpty()
-            val localVlm = LocalPresets.byModelKey(localKey)?.kind == LocalModelKind.VLM ||
-                vm.state.value.localModels.firstOrNull { it.modelKey == localKey }?.modelType == "VLM"
+            val localVlm = vm.state.value.mobiInfer.catalog.firstOrNull { it.id == localKey }?.vision == true
             Spacer(Modifier.height(10.dp))
             ThinDivider()
             Spacer(Modifier.height(8.dp))
@@ -1898,17 +2604,17 @@ private fun ModelDetailCard(vm: AppViewModel, profile: ProviderProfile, active: 
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            val contextOptions = if (profile.isLocal) LOCAL_CONTEXT_OPTIONS else CONTEXT_OPTIONS
+            val contextOptions = contextLevelsFor(profile.isLocal)
             contextOptions.forEach { (tokens, label) ->
                 SettingChip(
                     text = label,
                     selected = context == tokens,
-                    onClick = { vm.updateProfileSettings(profile.id) { it.copy(contextInput = tokens) } },
+                    onClick = { vm.setContextForProfile(profile.id, tokens, notify = false) },
                 )
             }
         }
         Text(
-            "当前 ${formatTokens(context)} · 超出时自动省略较早的消息",
+            "当前 ${formatTokens(context)} · 5 档与对话页上下文滑槽 / 设置页同步；超出时自动压缩较早对话（可在上下文胶囊开关）",
             style = MaterialTheme.typography.labelSmall,
             color = cs.onSurfaceVariant.copy(alpha = 0.75f),
             modifier = Modifier.padding(top = 6.dp),
@@ -1943,7 +2649,7 @@ private fun ModelDetailCard(vm: AppViewModel, profile: ProviderProfile, active: 
         Spacer(Modifier.height(4.dp))
         Text(
             if (profile.isLocal) {
-                val engineName = if (profile.localBackend == "LLAMA_SERVER") "llama-server" else "GenieX"
+                val engineName = if (profile.localBackend == "LLAMA_SERVER") "llama-server" else "MobiInfer"
                 "本地模型 ${profile.localModelId ?: profile.model} · 由 $engineName 运行"
             } else {
                 profile.baseUrl
@@ -1977,8 +2683,6 @@ private fun ModelDetailCard(vm: AppViewModel, profile: ProviderProfile, active: 
         }
     }
 }
-
-private val LOCAL_CONTEXT_OPTIONS = listOf(2048 to "2K", 4096 to "4K", 8192 to "8K")
 
 /** 让最后一条消息底部对齐视口的有限滚动偏移（远大于任意单条消息高度，且不会整数溢出）。 */
 private const val BOTTOM_SCROLL_OFFSET = 1_000_000
@@ -2036,13 +2740,14 @@ internal fun formatTokens(n: Int): String = when {
 }
 
 @Composable
-private fun PendingFileChip(file: AttachmentRef, onRemove: () -> Unit) {
+private fun PendingFileChip(file: AttachmentRef, onRemove: () -> Unit, onPreview: () -> Unit = {}) {
     val cs = MaterialTheme.colorScheme
     Row(
         Modifier
             .clip(RoundedCornerShape(10.dp))
             .background(cs.surfaceVariant)
             .border(1.dp, cs.secondary.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+            .clickable(onClick = onPreview)
             .padding(start = 8.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -2069,13 +2774,14 @@ private fun PendingFileChip(file: AttachmentRef, onRemove: () -> Unit) {
 }
 
 @Composable
-private fun SentFileChip(file: AttachmentRef) {
+private fun SentFileChip(file: AttachmentRef, onPreview: () -> Unit = {}) {
     val cs = MaterialTheme.colorScheme
     Row(
         Modifier
             .clip(RoundedCornerShape(8.dp))
             .background(cs.surface)
             .border(1.dp, cs.outlineVariant, RoundedCornerShape(8.dp))
+            .clickable(onClick = onPreview)
             .padding(horizontal = 8.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

@@ -33,10 +33,11 @@ enum class PowerMode(
 
 /** 引擎与参数面板的边界校验与默认值：UI、持久化清洗、引擎加载前防御共用同一套规则。 */
 object LocalParamBounds {
-    const val CONTEXT_MIN = 1024
-    const val CONTEXT_MAX = 8192
+    const val CONTEXT_MIN = 4096
+    const val CONTEXT_MAX = 1048576
     const val CONTEXT_WARN_THRESHOLD = 6192
-    val CONTEXT_PRESETS = listOf(2048, 4096, 6144, 8192)
+    /** 本地上下文 5 档快捷值（与对话页上下文滑槽的 1K/2K/4K/6K/8K 同步）。 */
+    val CONTEXT_PRESETS = listOf(1024, 2048, 4096, 6144, 8192)
     const val DEFAULT_CONTEXT = 4096
 
     const val THREADS_MIN = 1
@@ -159,28 +160,13 @@ object LocalParamBounds {
             "权重 + KV/运行时缓冲可能挤占可用内存，导致加载失败、被系统回收或降速；若出现压力请降到 4096 或改用 4B 模型。"
     }
 
-    /** 设置/配置脏数据清洗（读取旧版本或越界 JSON 时使用，保证不把非法值传给原生层）。 */
-    fun sanitizeSettingsValue(raw: AppSettings): AppSettings {
-        val ctx = raw.localContext.takeIf { it in CONTEXT_MIN..CONTEXT_MAX } ?: DEFAULT_CONTEXT
-        val nBatch = raw.localNBatch.coerceIn(NBATCH_MIN, NBATCH_MAX)
-        val nUBatch = raw.localNUBatch.coerceIn(NUBATCH_MIN, minOf(NUBATCH_MAX, nBatch))
-        val gpu = raw.localNGpuLayers.takeIf { it == -1 || it in 0..NGPU_LAYERS_MAX } ?: NGPU_LAYERS_DEFAULT
-        val cap = when {
-            raw.localCompactToolMaxTokens == TOOL_COMPACT_CAP_AUTO -> TOOL_COMPACT_CAP_AUTO
-            else -> raw.localCompactToolMaxTokens.coerceIn(TOOL_COMPACT_CAP_MIN, TOOL_COMPACT_CAP_MAX)
-        }
-        return raw.copy(
-            localContext = ctx,
-            localThreads = raw.localThreads.coerceIn(THREADS_MIN, THREADS_MAX),
-            localThreadsBatch = raw.localThreadsBatch.coerceIn(THREADS_MIN, THREADS_MAX),
-            localNBatch = nBatch,
-            localNUBatch = nUBatch,
-            localNGpuLayers = gpu,
-            localNSeqMax = raw.localNSeqMax.coerceIn(NSEQ_MAX_MIN, NSEQ_MAX_MAX),
-            localMaxToolRounds = raw.localMaxToolRounds.coerceIn(MAX_TOOL_ROUNDS_MIN, MAX_TOOL_ROUNDS_MAX),
-            localCompactToolMaxTokens = cap,
-        )
-    }
+    /** 设置/配置脏数据清洗：只清洗仍然有效的 MobiInfer 引擎字段。 */
+    fun sanitizeSettingsValue(raw: AppSettings): AppSettings = raw.copy(
+        miContextSize = raw.miContextSize.coerceIn(4096, 131072),
+        miMemoryBudgetMb = raw.miMemoryBudgetMb.coerceIn(0, 32768),
+        miMaxTokens = raw.miMaxTokens.coerceIn(256, 32768),
+        miTemperature = raw.miTemperature.coerceIn(0f, 2f),
+    )
 }
 
 /** UI 数字框的稳定文本格式：0.6 → "0.6"，1.0 → "1"，避免输入时被强制补零导致光标跳动。 */

@@ -245,6 +245,72 @@ private fun MobiInferSection(state: AppUiState, vm: AppViewModel) {
         return
     }
 
+    // 按本机内存与可用存储给出的推荐：降低首次选择 12 个模型包的成本
+    val recEntries = m.recommendedIds.mapNotNull { id -> m.catalog.firstOrNull { it.id == id } }
+    if (recEntries.isNotEmpty()) {
+        CardBox(Modifier.fillMaxWidth(), borderColor = cs.secondary.copy(alpha = 0.55f)) {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Badge("为你推荐", cs.secondaryContainer, cs.onSecondaryContainer)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        m.recommendReason,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                recEntries.forEachIndexed { idx, e ->
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) {
+                        Text(
+                            if (idx == 0) "首推" else "备选",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.secondary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "${e.name} · ${e.tier}（${formatStorage(e.sizeBytes)}${if (e.vision) " · 视觉" else ""}）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurface,
+                            modifier = Modifier.weight(1f),
+                        )
+                        val downloaded = e.id in m.downloaded
+                        val downloading = m.downloadingId == e.id
+                        when {
+                            downloading -> Text("下载中…", style = MaterialTheme.typography.labelSmall, color = cs.secondary)
+                            !downloaded -> PillButton(
+                                text = "下载",
+                                primary = idx == 0,
+                                enabled = m.downloadingId == null && !busy,
+                                onClick = { vm.mobiInferDownload(e.id) },
+                            )
+                            m.loadedId != e.id -> PillButton(
+                                text = "加载",
+                                primary = idx == 0,
+                                enabled = !busy,
+                                onClick = { vm.mobiInferLoad(e.id) },
+                            )
+                            else -> Text("已加载", style = MaterialTheme.typography.labelSmall, color = cs.secondary)
+                        }
+                    }
+                }
+                val lastEntry = m.lastLoadedId
+                    ?.takeIf { it != m.loadedId }
+                    ?.let { id -> m.catalog.firstOrNull { it.id == id } }
+                if (lastEntry != null) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "上次使用：${lastEntry.name} · ${lastEntry.tier}" +
+                            if (lastEntry.id in m.downloaded) "（可直接点「加载」）" else "（本地文件已删除，需重新下载）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+
     var lastGroup = ""
     m.catalog.forEach { entry ->
         val group = "${entry.name} · ${entry.params}"
@@ -272,6 +338,14 @@ private fun MobiInferSection(state: AppUiState, vm: AppViewModel) {
                     if (entry.vision) {
                         Spacer(Modifier.width(6.dp))
                         Badge("视觉", cs.surfaceVariant, cs.onSurfaceVariant)
+                    }
+                    if (entry.id == m.recommendedIds.firstOrNull()) {
+                        Spacer(Modifier.width(6.dp))
+                        Badge("推荐", cs.secondaryContainer, cs.onSecondaryContainer)
+                    }
+                    if (entry.id == m.lastLoadedId) {
+                        Spacer(Modifier.width(6.dp))
+                        Badge("上次使用", cs.surfaceVariant, cs.onSurfaceVariant)
                     }
                     Spacer(Modifier.weight(1f))
                     Text(formatStorage(entry.sizeBytes), style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)

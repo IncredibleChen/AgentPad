@@ -104,6 +104,11 @@ data class MobiInferUiState(
     val perfDecodeTps: Double = 0.0,
     val perfPrefillTokens: Double = 0.0,
     val perfDecodeTokens: Double = 0.0,
+    /** 按本机内存与可用存储给出的推荐模型（首推在前）及说明。 */
+    val recommendedIds: List<String> = emptyList(),
+    val recommendReason: String = "",
+    /** 上次成功加载过的模型 id（持久化），用于重启后提示「继续使用」。 */
+    val lastLoadedId: String? = null,
 )
 
 /**
@@ -443,6 +448,25 @@ object MobiInferHost {
         }
         val loaded = _state.value.loadedId?.takeIf { it in done }
         _state.update { it.copy(downloaded = done, loadedId = loaded) }
+        refreshRecommendation(ctx)
+    }
+
+    private fun prefs(ctx: Context): android.content.SharedPreferences =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** 按当前目录、物理内存与可用存储刷新推荐模型与「上次使用」模型。 */
+    private fun refreshRecommendation(ctx: Context) {
+        val st = _state.value
+        val freeBytes = runCatching { ctx.filesDir.usableSpace }.getOrDefault(0L)
+        val rec = ModelRecommender.recommend(st.catalog, readPhysicalMemMb(), freeBytes)
+        val last = prefs(ctx).getString("last_loaded_id", null)?.takeIf { id -> st.catalog.any { it.id == id } }
+        _state.update {
+            it.copy(
+                recommendedIds = rec.ids,
+                recommendReason = rec.reason,
+                lastLoadedId = last,
+            )
+        }
     }
 
     fun isDownloaded(ctx: Context, e: MobiInferCatalogEntry): Boolean {
@@ -586,6 +610,9 @@ object MobiInferHost {
         val root = modelRoot(ctx).canonicalFile
         val target = dir.canonicalFile
         if (target.path.startsWith(root.path + File.separator)) target.deleteRecursively()
+        if (prefs(ctx).getString("last_loaded_id", null) == entry.id) {
+            runCatching { prefs(ctx).edit().remove("last_loaded_id").apply() }
+        }
         rescanDownloaded(ctx)
         _state.update { it.copy(message = "已删除「${entry.name} ${entry.tier}」的本地文件") }
     }
@@ -764,10 +791,12 @@ object MobiInferHost {
                         runningKey = key,
                         apiModelId = apiModel,
                         backendDesc = desc,
+                        lastLoadedId = clean.id,
                         message = "已加载：${clean.name} ${clean.tier} · $desc · 127.0.0.1:$port",
                         error = "",
                     )
                 }
+                runCatching { prefs(ctx).edit().putString("last_loaded_id", clean.id).apply() }
                 Log.i(TAG, "model loaded: ${clean.id} port=$port apiModel=$apiModel desc=$desc")
                 startPressureGuard(ctx)
                 null
@@ -1123,27 +1152,12 @@ class MobiInferLocalEngine(
                 return@flow
             }
             // 自动 API：把本地配置档映射成指向 127.0.0.1 回环服务的内部请求（用户侧仍是本地模型）
-            val runtimeProfile = ProviderProfile(
-                id = profile.id,
-                name = profile.name,
-                baseUrl = "http://127.0.0.1:${st.runningPort}/v1",
-                apiKey = st.runningKey,
-                model = st.apiModelId.ifBlank { entry.id },
-                toolCalling = profile.toolCalling,
-                vision = profile.vision && entry.vision,
-                reasoning = profile.reasoning,
-                reasoningOnly = false,
-                allowDisableReasoning = true,
-                streaming = true,
-                systemPrompt = profile.systemPrompt,
-                defaultEffort = profile.defaultEffort,
-                supportedEfforts = profile.supportedEfforts,
-                contextInput = profile.contextInput,
-                contextOutput = profile.contextOutput,
-                temperature = profile.temperature,
-                maxTokens = profile.maxTokens,
-                timeoutSec = maxOf(profile.timeoutSec, 300),
-                lastTestOk = true,
+            val runtimeProfile = buildMobiInferRuntimeProfile(
+                profile = profile,
+                port = st.runningPort,
+                key = st.runningKey,
+                apiModelId = st.apiModelId,
+                entry = entry,
             )
             MobiInferHost.beginRequest()
             val start = System.currentTimeMillis()

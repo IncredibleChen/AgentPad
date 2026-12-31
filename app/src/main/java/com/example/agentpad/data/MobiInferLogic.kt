@@ -123,4 +123,48 @@ internal object MobiInferLogic {
         if (safeRelPath(entry.modelFile) !in entry.files.mapNotNull { safeRelPath(it) }) return "主模型不在文件列表中"
         return null
     }
+
+    /**
+     * 把本地配置档映射为指向本机 MobiInfer OpenAI 兼容服务的运行时配置：
+     * - 视觉输入仅在「配置档开启图片输入 && 该模型具备视觉投影(mmproj)」时生效；
+     * - 工具调用、思考开关、上下文/最大输出、温度等沿用用户配置；
+     * - 流式超时至少 300s，覆盖本地长上下文解码耗时。
+     */
+    fun buildRuntimeProfile(
+        profile: ProviderProfile,
+        port: Int,
+        key: String,
+        apiModelId: String,
+        entry: MobiInferCatalogEntry,
+    ): ProviderProfile = ProviderProfile(
+        id = profile.id,
+        name = profile.name,
+        baseUrl = "http://127.0.0.1:$port/v1",
+        apiKey = key,
+        model = apiModelId.ifBlank { entry.id },
+        toolCalling = profile.toolCalling,
+        vision = profile.vision && entry.vision,
+        reasoning = profile.reasoning,
+        reasoningOnly = false,
+        allowDisableReasoning = true,
+        streaming = true,
+        systemPrompt = profile.systemPrompt,
+        defaultEffort = profile.defaultEffort,
+        supportedEfforts = profile.supportedEfforts,
+        contextInput = profile.contextInput,
+        contextOutput = profile.contextOutput,
+        temperature = profile.temperature,
+        maxTokens = profile.maxTokens,
+        timeoutSec = maxOf(profile.timeoutSec, 300),
+        lastTestOk = true,
+    )
 }
+
+/** 顶层别名，供 MobiInferHost 以无接收者形式调用 [MobiInferLogic.buildRuntimeProfile]。 */
+internal fun buildMobiInferRuntimeProfile(
+    profile: ProviderProfile,
+    port: Int,
+    key: String,
+    apiModelId: String,
+    entry: MobiInferCatalogEntry,
+): ProviderProfile = MobiInferLogic.buildRuntimeProfile(profile, port, key, apiModelId, entry)

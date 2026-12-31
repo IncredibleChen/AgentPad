@@ -8,7 +8,7 @@
 
 AgentPad 是一款面向 Android 平板/手机的本地优先 AI 助手：既支持 OpenAI 兼容的远程 API，也内置 **MobiInfer 0.5.12** 本地推理（Hexagon NPU，本机 `127.0.0.1` OpenAI 兼容服务），支持 **VLM 图片理解**、**工具调用**、**多引擎联网搜索 / 深研模式**、**Word / Excel / PPT 文档 Agent** 与右侧栏多类型文件预览。
 
-> 当前版本：**v0.3.0**（versionCode 3）。仅支持 `arm64-v8a`，本地推理要求设备具备可用的 Hexagon NPU（推荐骁龙 8 Elite / SM8750 等）。
+> 当前版本：**v0.3.1**（versionCode 4）。仅支持 `arm64-v8a`，本地推理要求设备具备可用的 Hexagon NPU（推荐骁龙 8 Elite / SM8750 等）。
 
 ---
 
@@ -21,6 +21,7 @@ AgentPad 是一款面向 Android 平板/手机的本地优先 AI 助手：既支
 - **断点续传下载**：从 ModelScope 解析文件列表与大小，`Range` 续传 + 大小校验；25 GB 级模型包由前台服务 `MobiInferDownloadService` 在后台/锁屏时继续下载并展示通知进度。
 - **本地目录导入**：通过 SAF 目录树导入已下载的模型目录，先复制到临时目录、校验文件名与剩余空间后再原子改名生效；取消或失败自动清理临时文件，不留下半成品目录。
 - **内存与稳定性**：原生 `nativePressureStep` 每秒巡检可用内存并联动专家缓存 / KV 回收；请求前预检；预填充进度节流上报；启动时配置 KV 快照（2.5 GiB 上限）；上下文因内存不足自动降档（8K/4K 等）后重试；仅在「首轮且尚未产生任何输出」时才重试，避免工具已执行后重跑造成重复副作用。
+- **模型推荐与上次使用**：按本机物理内存与可用存储自动给出首推 / 备选模型（在模型列表中标记「推荐」，并在顶部提供一键下载 / 加载卡片）；成功加载过的模型持久化为「上次使用」，重启后提示可直接继续加载。
 - **能力**：多模态投影 `loadMmproj`、思考模式开关、弹性专家缓存、KV 快照复用；`仅 NPU` 后端校验（非 NPU 后端将拒绝加载并提示）。
 
 ### 引擎设置与推理参数
@@ -72,11 +73,16 @@ AgentPad 是一款面向 Android 平板/手机的本地优先 AI 助手：既支
 
 ```text
 app/src/main/java/com/example/agentpad/
-├── AppViewModel.kt              # 全局状态、会话编排、工具确认、内存换出、MobiInfer 管理
+├── AppViewModel.kt              # 全局状态门面、会话编排、工具确认（内存 / 本地模型 / 检索已拆出控制器）
+├── AppUiState.kt                # AppUiState、Destination、StreamingDraft（独立轻量流式草稿）
+├── ConversationMemoryController.kt # 内存采样、会话换出 / 读回、前台释放、持久化回填
+├── MobiInferController.kt       # 引擎开关、目录刷新、下载 / 导入 / 加载 / 卸载、参数与配置档激活
+├── ChatSearchCoordinator.kt     # 多引擎检索扇出、深研聚合、参考资料块构造
 ├── MainActivity.kt
 ├── data/
 │   ├── MobiInferHost.kt         # MobiInfer 引擎宿主：目录/下载/导入/加载/压力回调/本机服务
-│   ├── MobiInferLogic.kt        # 纯逻辑：路径与目录条目校验、内存失败判定、重试门控、进度节流
+│   ├── MobiInferLogic.kt        # 纯逻辑：路径与目录条目校验、内存失败判定、重试门控、进度节流、运行时配置映射
+│   ├── ModelRecommender.kt      # 按内存与可用存储推荐模型（首推 / 备选）
 │   ├── MobiInferDownloadService.kt # 模型下载前台服务
 │   ├── LocalEngine.kt           # LocalEngine 接口 + llama-server 备用引擎
 │   ├── LocalModels.kt / LocalParamBounds.kt / LocalSampling.kt # 参数边界、采样与工具结果压缩分页
@@ -93,7 +99,7 @@ app/src/main/java/com/example/agentpad/
 └── ui/                          # 聊天、文档面板、文件预览、模型设置、本地模型等 Compose UI
 app/src/main/jniLibs/arm64-v8a/  # MobiInfer 0.5.12 原生库（llama.cpp / ggml / HTP 变体）
 app/src/main/assets/             # mobiinfer_catalog.json、内置技能说明
-app/src/test/                    # 32 个测试类、196 项 JVM 单元测试
+app/src/test/                    # 33 个测试类、203 项 JVM 单元测试
 ```
 
 ---
@@ -109,7 +115,7 @@ app/src/test/                    # 32 个测试类、196 项 JVM 单元测试
 ### 构建与测试
 
 ```bash
-# 运行全部单元测试（196 项）
+# 运行全部单元测试（203 项）
 ./gradlew :app:testDebugUnitTest
 
 # 构建 Debug APK
@@ -141,7 +147,7 @@ Windows 下可使用 `gradlew.bat`。若 Gradle 找不到 JDK，请设置 `JAVA_
 
 ## 下载
 
-- **Releases**：前往 [Releases](../../releases) 页面下载最新 `AgentPad-v0.3.0.apk`（上一版本 `AgentPad-v0.2.0.apk` 仍可在 Releases 中获取）。
+- **Releases**：前往 [Releases](../../releases) 页面下载最新 `AgentPad-v0.3.1.apk`（上一版本 `AgentPad-v0.2.0.apk` 仍可在 Releases 中获取）。
 - 该 APK 为 Release 构建并使用 Android 调试证书签名，适合侧载体验；如需发布到应用商店请替换为自有签名。
 - 支持 Android 8.0（API 27）及以上 `arm64-v8a` 设备。
 
@@ -149,9 +155,10 @@ Windows 下可使用 `gradlew.bat`。若 Gradle 找不到 JDK，请设置 `JAVA_
 
 ## 测试
 
-仓库包含 32 个测试类、196 项 JVM 单元测试，覆盖：
+仓库包含 33 个测试类、203 项 JVM 单元测试，覆盖：
 
-- MobiInfer 目录与导入路径校验、条目清洗、内存失败判定、重试门控与预填充节流（`MobiInferLogicTest`）
+- MobiInfer 目录与导入路径校验、条目清洗、内存失败判定、重试门控、预填充节流与运行时视觉配置映射（`MobiInferLogicTest`）
+- 按设备内存 / 可用存储的模型推荐（`ModelRecommenderTest`）
 - OOXML 解析、无损修改、从零创建与段落快照编号（`OfficeEngineTest`、`OoxmlBuilderTest`）
 - 常见文件创建：文本/JSON/SVG/位图/PDF 生成、类型与文件名解析（`DocumentFileBuilderTest`）
 - 本地采样推荐、工具结果预算与分页、历史压缩规划（`LocalSamplingTest`、`ToolContextBudgetTest`）
@@ -171,6 +178,17 @@ Windows 下可使用 `gradlew.bat`。若 Gradle 找不到 JDK，请设置 `JAVA_
 ```bash
 ./gradlew :app:testDebugUnitTest
 ```
+
+## 持续集成
+
+`.github/workflows/android.yml` 在每次 push / PR 时运行单元测试并产出 debug APK 工件；推送 `v*` 标签时额外构建 release APK 并自动创建 GitHub Release（附带 `app-release.apk`）。
+
+```bash
+# 触发自动发布：先确保版本号已更新，再打标签推送
+git tag v0.3.1 && git push origin v0.3.1
+```
+
+CI 使用 JDK 25、Android SDK Platform 37 与 Build-Tools 36.0.0；release 仍沿用调试证书签名（与本地构建一致），正式分发请替换签名配置。
 
 ---
 

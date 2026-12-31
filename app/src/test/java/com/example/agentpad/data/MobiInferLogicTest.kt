@@ -117,6 +117,50 @@ class MobiInferLogicTest {
     }
 
     @Test
+    fun runtimeProfileMapsLoopbackEndpointAndGatesVisionByModelCapability() {
+        val base = ProviderProfile(
+            id = "p-local",
+            name = "本地档",
+            baseUrl = "",
+            apiKey = "",
+            model = "qwen-demo",
+            toolCalling = true,
+            vision = true,
+            reasoning = true,
+            streaming = false,
+            systemPrompt = "sys",
+            contextInput = 16384,
+            contextOutput = 8192,
+            temperature = 0.7f,
+            maxTokens = 2048,
+            timeoutSec = 60,
+        )
+        val visionEntry = entry().copy(id = "qwen-demo", vision = true, mmprojFile = "models/mmproj-F16.gguf")
+        val textEntry = entry().copy(id = "qwen-demo", vision = false, mmprojFile = null)
+
+        val r = MobiInferLogic.buildRuntimeProfile(base, 18282, "secret-key", "served-model", visionEntry)
+        assertEquals("http://127.0.0.1:18282/v1", r.baseUrl)
+        assertEquals("secret-key", r.apiKey)
+        assertEquals("served-model", r.model)
+        assertTrue(r.vision)
+        assertTrue(r.toolCalling)
+        assertTrue(r.streaming)
+        assertEquals("sys", r.systemPrompt)
+        assertEquals(16384, r.contextInput)
+        assertEquals(2048, r.maxTokens)
+        assertEquals(300, r.timeoutSec) // 本地长解码至少 300s 超时
+
+        // apiModelId 为空时回退为目录条目 id
+        assertEquals("qwen-demo", MobiInferLogic.buildRuntimeProfile(base, 18283, "k", "", textEntry).model)
+        // 模型不具备视觉投影时，即使配置档开启图片输入也不会向本地服务发送图片
+        assertFalse(MobiInferLogic.buildRuntimeProfile(base, 18283, "k", "", textEntry).vision)
+        // 配置档本身关闭图片输入时同样不启用视觉
+        assertFalse(MobiInferLogic.buildRuntimeProfile(base.copy(vision = false), 18283, "k", "", visionEntry).vision)
+        // 较长的自定义超时保留（仅抬高下限）
+        assertEquals(600, MobiInferLogic.buildRuntimeProfile(base.copy(timeoutSec = 600), 18282, "k", "", visionEntry).timeoutSec)
+    }
+
+    @Test
     fun prefillReportingIsThrottledButAlwaysReportsStartAndFinish() {
         assertTrue(MobiInferLogic.shouldReportPrefill(0, 0, 5, 1000))
         assertFalse(MobiInferLogic.shouldReportPrefill(5, 1000, 5, 1000))

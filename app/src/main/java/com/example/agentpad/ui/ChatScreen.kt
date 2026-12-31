@@ -54,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -133,6 +134,8 @@ fun ChatScreen(state: AppUiState, vm: AppViewModel, widthClass: WidthClass, onOp
     val context = LocalContext.current
     val conv = state.currentConversation
     val profile = state.activeProfile
+    // 流式正文走独立的轻量状态流：只有本屏重组，不触发侧栏/文档栏等全局重组
+    val streamDraft by vm.streamDraft.collectAsStateWithLifecycle()
     Column(Modifier.fillMaxSize().background(cs.background).imePadding()) {
         ChatTopBar(state, vm, widthClass, onOpenDrawer, conv, profile)
         ThinDivider()
@@ -185,8 +188,14 @@ fun ChatScreen(state: AppUiState, vm: AppViewModel, widthClass: WidthClass, onOp
                             } else {
                                 null
                             }
+                            // 流式草稿尚未合并回会话消息：渲染时叠加显示，结束/停止后以合并结果为准
+                            val display = if (streamDraft.active && streamDraft.messageId == msg.id) {
+                                msg.copy(content = streamDraft.content, reasoning = streamDraft.reasoning)
+                            } else {
+                                msg
+                            }
                             MessageItem(
-                                msg = msg,
+                                msg = display,
                                 isLastAssistant = msg.id == lastAssistantId,
                                 streaming = state.streaming,
                                 searchNote = searchingNote,
